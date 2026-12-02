@@ -699,10 +699,12 @@ fn conforms() {
         let volatile_body = unprobed.check == Check::Bodies
             && !["browse-style", "browse-layout"].contains(&unprobed.endpoint.as_str())
             && unprobed.reason == "uncacheable, time-varying, or volatile answer: independent calls cannot establish method agreement (Suite::live, expiry or CACHEABLE's byte comparison)";
+        // Conformance 0.16 rewords this diagnostic for the same unprobed action.
         let unfired_delete = unprobed.endpoint == "annotation"
             && unprobed.verb == Verb::Delete
             && unprobed.check == Check::Outputs
-            && unprobed.reason == "never fired under root: a mutating action is fired only by the pipeline probe (PIPELINE, on an action declaring `content`), so what it serves was not observed";
+            && unprobed.reason
+                == "not probed: mutating action (no content= for the pipeline probe to fire)";
         assert!(
             volatile_body || unfired_delete,
             "unexpected unprobed check: {unprobed:?}\n{report}"
