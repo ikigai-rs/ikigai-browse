@@ -398,6 +398,7 @@ margin:.25rem 0 .5rem 0}\n\
 .browse-pr-state{font-size:.72em;white-space:nowrap;padding:.05em .5em;\
 border:1px solid currentColor;border-radius:999px;color:var(--browse-muted)}\n\
 .browse-pr-branch,.browse-pr-updated{color:var(--browse-muted);font-size:.85em}\n\
+.browse-prs-more{min-width:24px;min-height:24px}\n\
 .browse-prs-empty,.browse-prs-scope{color:var(--browse-muted)}\n\
 .browse-pr-meta h3{margin:.25rem 0}\n\
 .browse-pr-line,.browse-pr-head{margin:.1rem 0;color:var(--browse-muted);font-size:.9em}\n\

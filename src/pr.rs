@@ -87,6 +87,12 @@ const FACADE_LOG: &str = "urn:repo:log";
 /// One PR's changed paths, one per line (0.1.5).
 const FACADE_FILES: &str = "urn:repo:pr:files";
 
+/// Initial visible size of the full repository HTML listing.
+const PR_PAGE_SIZE: usize = 30;
+/// The facade sorts by updated time using GitHub search, which exposes at most
+/// 1,000 results for one query. Its text face supplies no total count.
+const PR_SEARCH_WINDOW: usize = 1_000;
+
 // --- fan-out bounds (the scoped listing's cost ceiling) -----------------------
 
 /// At most this many open PRs (the facade's recency order — the most recently
@@ -533,8 +539,8 @@ impl Endpoint for PrsEndpoint {
         // The 0.1.4 facade args, forwarded when the invocation carries them. Since
         // core 0.1.105 the kernel injects a DECLARED default into the invocation,
         // so `state` always arrives (`open` when the caller named none, the same
-        // default the facade declares for itself) and is always forwarded; `limit`
-        // declares no default and still reaches the facade only when supplied.
+        // default the facade declares for itself) and is always forwarded.
+        // Raw faces and embedded previews still forward limit= only if supplied.
         let embed = inv.optional_str("chrome")?.is_some_and(|c| c == "embed");
         let mut args = vec![dir_arg(root)];
         for name in ["state", "limit"] {
@@ -551,16 +557,37 @@ impl Endpoint for PrsEndpoint {
                 facade(inv, FACADE_LIST, &args).await
             }
             t if t.starts_with("text/html") => {
+                let limit = if embed {
+                    // The root tree's recent-PRs preview is still rows-only.
+                    None
+                } else {
+                    let limit = match inv.optional_str("limit")? {
+                        Some(value) => {
+                            value
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&n| n > 0)
+                                .ok_or_else(|| Error::InvalidArgument {
+                                    name: "limit".to_string(),
+                                    detail: "must be a positive PR count".to_string(),
+                                })? as usize
+                        }
+                        None => PR_PAGE_SIZE,
+                    }
+                    .min(PR_SEARCH_WINDOW);
+                    // Ask for one extra row so even an exactly full final page
+                    // won't offer a continuation. Never probe past the search cap.
+                    args.retain(|(name, _)| *name != "limit");
+                    args.push(("limit", (limit + 1).min(PR_SEARCH_WINDOW).to_string()));
+                    Some(limit)
+                };
                 let listing = facade(inv, FACADE_LIST, &args).await?;
-                let text = String::from_utf8_lossy(&listing.bytes).to_string();
-                // chrome=embed: the rows-only fragment another face folds in
-                // (the root tree's lazy recent-PRs block) — no crumbs, no
-                // wrapper, the embedding page already carries both.
+                let text = String::from_utf8_lossy(&listing.bytes);
                 let state = inv.optional_str("state")?.unwrap_or("open");
-                Ok(repr_utf8("text/html", prs_html(repo, &text, state, embed)))
+                Ok(repr_utf8("text/html", prs_html(repo, &text, state, limit)))
             }
             // The default face is the facade's text contract, untouched:
-            // number⇥title⇥branch⇥updated[⇥state] per line, empty = no PRs.
+            // number⇥title⇥state⇥branch⇥updated per line, empty = no PRs.
             _ => facade(inv, FACADE_LIST, &args).await,
         }
     }
@@ -584,10 +611,11 @@ fn prs_description() -> Description {
              resolved through the kernel from ikigai-repo's urn:repo:pr:list facade run \
              in the root's directory (the facades must be mounted in the composition and \
              enforce their own exec capability; unmounted, this answers a typed NotFound \
-             naming the gap). state= and limit= forward to the facade (ikigai-repo >= \
-             0.1.4: state filtering plus recency sort; omitted, the facade's own \
-             defaults apply — open PRs, unlimited). text/plain (default) is one \
-             number<TAB>title<TAB>branch<TAB>updated<TAB>state line per PR — an empty \
+             naming the gap). state= defaults to open. For text, JSON and embedded HTML, \
+             limit= is forwarded when supplied (the facade defaults to 30). Full HTML \
+             shows 30 rows by default and can request more up to GitHub's search window. \
+             text/plain (default) is one number<TAB>title<TAB>state<TAB>branch<TAB>updated \
+             line per PR — an empty \
              body means no matching PRs, not an error; as=application/json passes the \
              facade's structured rows through; as=text/html renders the listing with \
              each PR linking its page (urn:repo:{repo}:pr:{n}) — chrome=embed serves \
@@ -692,8 +720,10 @@ fn prs_state_line(repo: &str, state: &str) -> String {
     out
 }
 
-fn prs_html(repo: &str, listing: &str, state: &str, embed: bool) -> String {
+fn prs_html(repo: &str, listing: &str, state: &str, limit: Option<usize>) -> String {
     let mut rows = String::new();
+    let mut shown = 0;
+    let mut more = false;
     for line in listing.lines() {
         let mut cols = line.split('\t');
         let (Some(number), Some(title)) = (cols.next(), cols.next()) else {
@@ -713,18 +743,53 @@ fn prs_html(repo: &str, listing: &str, state: &str, embed: bool) -> String {
             ("", third)
         };
         let updated = cols.next().unwrap_or("");
+        if limit == Some(shown) {
+            more = true;
+            break;
+        }
         rows.push_str(&pr_row_li(repo, n, title, state, branch, updated));
+        shown += 1;
     }
     let body = prs_list_body(rows);
-    if embed {
+    let Some(limit) = limit else {
         return body;
-    }
+    };
     let mut out = String::from("<div class=\"browse\">");
     out.push_str(&pr_crumbs(repo, None, None));
     out.push_str(&prs_state_line(repo, state));
     out.push_str(&body);
+    out.push_str(&prs_summary(repo, state, limit, shown, more));
     out.push_str("</div>");
     out
+}
+
+/// htmx restores focus by ID after replacing the fragment. Keep that ID on the
+/// next button or, if there is no next request, on the final count. The explicit
+/// focus-scroll keeps the restored focus in view as the list gets longer.
+fn prs_summary(repo: &str, state: &str, limit: usize, shown: usize, more: bool) -> String {
+    let noun = if shown == 1 {
+        "pull request"
+    } else {
+        "pull requests"
+    };
+    if more && limit < PR_SEARCH_WINDOW {
+        let next = (limit * 2).min(PR_SEARCH_WINDOW);
+        let target = attr(&format!("{} state={state} limit={next}", prs_iri(repo)));
+        format!(
+            "<p id=\"browse-prs-count\">Showing {shown} {noun}. More are available.</p>\
+             <button type=\"button\" id=\"browse-prs-more\" class=\"browse-prs-more\" \
+             aria-describedby=\"browse-prs-count\" \
+             hx-get=\"/k/source {target} as=text/html\" hx-target=\"#browse\" \
+             hx-swap=\"innerHTML focus-scroll:true\">Show more pull requests</button>"
+        )
+    } else {
+        let note = if shown == PR_SEARCH_WINDOW {
+            " GitHub search only exposes the first 1,000 results. Older pull requests may exist."
+        } else {
+            ""
+        };
+        format!("<p id=\"browse-prs-more\" tabindex=\"-1\">Showing {shown} {noun}.{note}</p>")
+    }
 }
 
 // --- the path-scoped listing --------------------------------------------------
@@ -906,6 +971,7 @@ impl Endpoint for PrsScopedEndpoint {
             }
         }
 
+        let truncated = limit.is_some_and(|limit| rows.len() > limit);
         if let Some(limit) = limit {
             rows.truncate(limit);
         }
@@ -951,7 +1017,22 @@ impl Endpoint for PrsScopedEndpoint {
                     "<p class=\"browse-prs-scope\">pull requests touching {}/&#8230;</p>",
                     html_text(&scope)
                 ));
+                let window = match state.as_str() {
+                    "open" => format!("Checks the {OPEN_PROBE} most recently updated open pull requests."),
+                    "merged" => format!("Scans the last {LOG_WINDOW} commits touching this path for squash merges."),
+                    _ => format!(
+                        "Scans the last {LOG_WINDOW} commits touching this path for squash merges and \
+                         checks the {OPEN_PROBE} most recently updated open pull requests."
+                    ),
+                };
+                out.push_str(&format!("<p>{window}</p>"));
                 out.push_str(&body);
+                if truncated {
+                    out.push_str(&format!(
+                        "<p>Showing {} of the pull requests found within this window.</p>",
+                        rows.len()
+                    ));
+                }
                 out.push_str("</div>");
                 Ok(repr_utf8("text/html", out))
             }
@@ -2029,6 +2110,7 @@ mod tests {
                         .get("as")
                         .is_some_and(|a| a.starts_with("application/json"));
                     let pr_arg = args.get("pr").and_then(|v| v.parse::<u64>().ok());
+                    let limit = args.get("limit").and_then(|v| v.parse().ok()).unwrap_or(30);
                     state.calls.lock().unwrap().push((iri.to_string(), args));
                     match iri {
                         FACADE_LIST if want_json => Ok(repr(
@@ -2036,7 +2118,9 @@ mod tests {
                             state.list_json.lock().unwrap().clone(),
                         )),
                         FACADE_LIST => {
-                            Ok(repr_utf8("text/plain", state.list.lock().unwrap().clone()))
+                            let list = state.list.lock().unwrap();
+                            let limited: String = list.split_inclusive('\n').take(limit).collect();
+                            Ok(repr_utf8("text/plain", limited))
                         }
                         FACADE_VIEW => Ok(repr(
                             "application/json",
@@ -2325,7 +2409,11 @@ mod tests {
         assert!(!html.contains("\">all</button>"), "{html}");
         let forwarded = state.calls_to(FACADE_LIST).pop().unwrap();
         assert_eq!(forwarded.get("state"), Some(&"all".to_string()));
-        assert_eq!(forwarded.get("limit"), Some(&"10".to_string()));
+        // Full HTML probes one more than the visible limit.
+        assert_eq!(forwarded.get("limit"), Some(&"11".to_string()));
+        source(&k, "urn:repo:demo:prs", &[("limit", "10")]).unwrap();
+        let forwarded = state.calls_to(FACADE_LIST).pop().unwrap();
+        assert_eq!(forwarded.get("limit").map(String::as_str), Some("10"));
 
         // chrome=embed is the rows-only fragment — no crumbs, no wrapper.
         let embedded = body(
@@ -2373,6 +2461,101 @@ mod tests {
             ),
             "{html}"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn repository_pr_listing_reaches_older_rows() {
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        *state.list.lock().unwrap() = (1..=61)
+            .rev()
+            .map(|n| format!("{n}\tPR {n}\tMERGED\tbranch\tdate\n"))
+            .collect();
+        let k = pages_kernel(&root, &store, &state);
+        let iri = "urn:repo:demo:prs";
+        let load = |limit: &str| {
+            let mut args = vec![("as", "text/html"), ("state", "all")];
+            if !limit.is_empty() {
+                args.push(("limit", limit));
+            }
+            body(&source(&k, iri, &args).unwrap())
+        };
+        let mut html = load("");
+        let rows = |html: &str| -> Vec<u64> {
+            html.split("class=\"browse-pr\"")
+                .skip(1)
+                .map(|row| {
+                    row.split_once(">#")
+                        .unwrap()
+                        .1
+                        .split_once(' ')
+                        .unwrap()
+                        .0
+                        .parse()
+                        .unwrap()
+                })
+                .collect()
+        };
+        for (shown, next) in [(30, "60"), (60, "120")] {
+            assert_eq!(rows(&html), (1..=61).rev().take(shown).collect::<Vec<_>>());
+            assert!(html.contains(&format!(
+                "Showing {shown} pull requests. More are available."
+            )));
+            let button = html
+                .split_once("<button type=\"button\" id=\"browse-prs-more\"")
+                .unwrap()
+                .1;
+            assert!(button.contains("aria-describedby=\"browse-prs-count\""));
+            assert!(button.contains("hx-swap=\"innerHTML focus-scroll:true\""));
+            assert!(button.contains(">Show more pull requests</button>"));
+            let url = button
+                .split_once("hx-get=\"")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0;
+            let limit = url
+                .strip_prefix("/k/source urn:repo:demo:prs state=all limit=")
+                .unwrap()
+                .strip_suffix(" as=text/html")
+                .unwrap();
+            assert_eq!(limit, next);
+            html = load(limit);
+        }
+        assert_eq!(rows(&html), (1..=61).rev().collect::<Vec<_>>());
+        assert!(html.contains("id=\"browse-prs-more\" tabindex=\"-1\">Showing 61 pull requests."));
+        assert!(!html.contains("Show more pull requests"));
+        let calls = state.calls_to(FACADE_LIST);
+        assert_eq!(
+            calls
+                .iter()
+                .map(|args| args["limit"].as_str())
+                .collect::<Vec<_>>(),
+            ["31", "61", "121"]
+        );
+        assert!(calls.iter().all(|args| args["state"] == "all"));
+
+        // Exactly the requested size is also terminal.
+        let html = load("61");
+        assert_eq!(rows(&html).len(), 61);
+        assert!(!html.contains("Show more pull requests"));
+
+        // At GitHub's search ceiling the facade cannot tell whether more exist.
+        *state.list.lock().unwrap() = (1..=1001)
+            .rev()
+            .map(|n| format!("{n}\tPR {n}\tMERGED\tbranch\tdate\n"))
+            .collect();
+        let almost = load("960");
+        assert!(almost.contains("state=all limit=1000 as=text/html"));
+        let max = load("1000");
+        assert_eq!(rows(&max).len(), 1000);
+        assert!(max.contains("Showing 1000 pull requests."));
+        assert!(max.contains("Older pull requests may exist."));
+        assert!(!max.contains("Show more pull requests"));
+        assert_eq!(state.calls_to(FACADE_LIST).last().unwrap()["limit"], "1000");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2531,6 +2714,30 @@ mod tests {
             html.contains("pull requests touching src/&#8230;"),
             "{html}"
         );
+        assert!(html.contains("last 100 commits touching this path for squash merges"));
+        assert!(html.contains("20 most recently updated open pull requests"));
+        let open = body(
+            &source(
+                &k,
+                "urn:repo:demo:prs:src",
+                &[("as", "text/html"), ("state", "open")],
+            )
+            .unwrap(),
+        );
+        assert!(open.contains("20 most recently updated open pull requests"));
+        assert!(!open.contains("last 100 commits"));
+        let merged = body(
+            &source(
+                &k,
+                "urn:repo:demo:prs:src",
+                &[("as", "text/html"), ("state", "merged"), ("limit", "1")],
+            )
+            .unwrap(),
+        );
+        assert!(merged.contains("last 100 commits touching this path for squash merges"));
+        assert!(!merged.contains("20 most recently updated open pull requests"));
+        assert!(merged.contains("Showing 1 of the pull requests found within this window."));
+
         // Crumbs: repo and prs live, the scope inert; rows link the pages.
         assert!(
             html.contains("<span class=\"browse-here\">src</span>"),
