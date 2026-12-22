@@ -57,6 +57,7 @@ use crate::explain::{
     asks_a_model, entry_iri, explain_turtle, iso8601, load_entry, parse_iri, provider_label,
     resolve_model, store_entry, truncate, truncated_len, ArchiveEntry, CAP_NET, SYSTEM_PROMPT,
 };
+use crate::pr_diff::{readable_diff, ReadableDiff};
 use crate::review::{
     answer_excerpt, body_ends, load_pass, parse_findings, pass_iri, pass_turtle, store_pass,
     Answer, Ending, PassEntry,
@@ -255,12 +256,29 @@ fn dir_arg(root: &Path) -> (&'static str, String) {
 /// The PR's unified diff, through the kernel — also the annotation layer's
 /// drift fetch ([`crate::annotate`] calls it to reconcile PR annotations).
 pub(crate) async fn diff_text(inv: &Invocation<'_>, root: &Path, n: u64) -> Result<String> {
+    Ok(pr_diff(inv, root, n).await?.text)
+}
+
+/// The PR's diff made readable ([`readable_diff`], ledger #5208): a file of
+/// binary bytes no longer refuses the whole pull request. It is named, its
+/// content left out and its path listed in `withheld`; no raw control byte but
+/// tab and newline survives. A diff without such bytes is returned unchanged.
+async fn pr_diff(inv: &Invocation<'_>, root: &Path, n: u64) -> Result<ReadableDiff> {
     let repr = facade(inv, FACADE_DIFF, &[("pr", n.to_string()), dir_arg(root)]).await?;
-    String::from_utf8(repr.bytes).map_err(|_| {
-        Error::Endpoint(format!(
-            "browse: `{FACADE_DIFF}` returned a non-UTF-8 diff for pr {n}"
-        ))
-    })
+    Ok(readable_diff(&repr.bytes))
+}
+
+/// What a prompt says about the files whose binary content was left out of
+/// the diff it carries: nothing when there are none.
+fn withheld_note(withheld: &[String]) -> String {
+    if withheld.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nLeft out: these files hold binary content, which was not sent; only their \
+         names are in the diff: {}.",
+        withheld.join(", ")
+    )
 }
 
 /// The metadata the structured view face carries — the fields the pages and
@@ -1461,14 +1479,18 @@ impl Endpoint for PrExplainEndpoint {
         }
 
         // Miss under the current tag: derive from the diff, archive, serve.
-        let diff = diff_text(inv, root, n).await?;
+        let ReadableDiff {
+            text: diff,
+            withheld,
+        } = pr_diff(inv, root, n).await?;
         let prompt = format!(
-            "{PR_PROMPT}\n\nRepository: {repo}\nPull request: #{} {}\nBranch: {} -> {}\n\n\
+            "{PR_PROMPT}\n\nRepository: {repo}\nPull request: #{} {}\nBranch: {} -> {}{}\n\n\
              ```diff\n{}\n```",
             view.number,
             view.title,
             view.head_ref,
             view.base_ref,
+            withheld_note(&withheld),
             truncate(&diff, config.max_prompt_bytes),
         );
         let (text, ending) = ask_ending(
@@ -1649,7 +1671,10 @@ impl PrReviewEndpoint {
         let view = view(inv, root, n).await?;
         // The diff is needed on BOTH paths: the anchor surface on a miss, the
         // drift-reconciliation surface on a hit.
-        let diff = diff_text(inv, root, n).await?;
+        let ReadableDiff {
+            text: diff,
+            withheld,
+        } = pr_diff(inv, root, n).await?;
         let model = model_label(inv, &config.review_provider, &config.review_model_label).await;
         let tag = format!("{PR_REVIEW_PROMPT_VERSION}@{model}");
 
@@ -1679,10 +1704,11 @@ impl PrReviewEndpoint {
 
         // Miss: derive one pass. Ask, parse, anchor in the diff, mint, archive.
         let prompt = format!(
-            "{PR_REVIEW_PROMPT}\n\nRepository: {repo}\nPull request: #{} {}\n\n```diff\n{}\n```\
+            "{PR_REVIEW_PROMPT}\n\nRepository: {repo}\nPull request: #{} {}{}\n\n```diff\n{}\n```\
              \n\n{PR_REVIEW_REMINDER}",
             view.number,
             view.title,
+            withheld_note(&withheld),
             truncate(&diff, config.max_prompt_bytes),
         );
         let (answer, ending) = ask_ending(
@@ -1981,7 +2007,7 @@ mod tests {
     use super::*;
     use crate::annotate::CAP_ANNOTATE;
     use futures::executor::block_on;
-    use ikigai_core::{Capability, Exact, Fallback, FnEndpoint, Kernel};
+    use ikigai_core::{Capability, Exact, Fallback, FnEndpoint, Kernel, ReprType};
     use oxigraph::store::Store;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -2025,7 +2051,7 @@ mod tests {
         list: Mutex<String>,
         list_json: Mutex<String>,
         view: Mutex<serde_json::Value>,
-        diff: Mutex<String>,
+        diff: Mutex<Vec<u8>>,
         log_json: Mutex<String>,
         files: Mutex<BTreeMap<u64, String>>,
         calls: Mutex<Vec<(String, BTreeMap<String, String>)>>,
@@ -2049,7 +2075,7 @@ mod tests {
                     "url": "https://github.com/demo/demo/pull/3",
                     "body": "Adds beta between alpha and gamma.",
                 })),
-                diff: Mutex::new(DIFF.to_string()),
+                diff: Mutex::new(DIFF.as_bytes().to_vec()),
                 log_json: Mutex::new("[]".to_string()),
                 files: Mutex::new(BTreeMap::new()),
                 calls: Mutex::new(Vec::new()),
@@ -2065,7 +2091,13 @@ mod tests {
         }
 
         fn set_diff(&self, diff: &str) {
-            *self.diff.lock().unwrap() = diff.to_string();
+            self.set_diff_bytes(diff.as_bytes());
+        }
+
+        /// A diff as the facade's raw bytes, which need not be UTF-8: gh passes
+        /// a file's content through unchanged (ledger #5208).
+        fn set_diff_bytes(&self, diff: &[u8]) {
+            *self.diff.lock().unwrap() = diff.to_vec();
         }
 
         fn set_oid(&self, oid: &str) {
@@ -2137,7 +2169,10 @@ mod tests {
                                 .unwrap_or_default();
                             Ok(repr_utf8("text/plain", body))
                         }
-                        _ => Ok(repr_utf8("text/plain", state.diff.lock().unwrap().clone())),
+                        _ => Ok(Representation::new(
+                            ReprType::new("text/plain"),
+                            state.diff.lock().unwrap().clone(),
+                        )),
                     }
                 })
                 .with_description(
@@ -2936,6 +2971,204 @@ mod tests {
             Some(&root.to_string_lossy().into_owned())
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The file `ikigai-bayes` PR 21 added: a text-looking name holding
+    /// encrypted bytes, which are not UTF-8 and carry ESC and NUL-free noise.
+    const BINARY_SECTION: &[u8] = b"diff --git a/fixtures/secret.json b/fixtures/secret.json\n\
+          new file mode 100644\n\
+          index 0000000..1111111\n\
+          --- /dev/null\n\
+          +++ b/fixtures/secret.json\n\
+          @@ -0,0 +1,2 @@\n\
+          +\xff\xfe\x1b[31m\x9c\xc3(\x80\x81\x1bZ\xf0\x28\x8c\xbc\n\
+          +\x8f\xa0\x1b\x07\xfe\xff\n";
+
+    /// One ordinary file and one binary one, as gh's diff hands them over.
+    fn mixed_diff() -> Vec<u8> {
+        let mut diff = DIFF.as_bytes().to_vec();
+        diff.extend_from_slice(BINARY_SECTION);
+        diff
+    }
+
+    /// Ledger #5208: one file of binary bytes must not refuse the whole pull
+    /// request. Every face renders; the ordinary file's diff is unchanged; the
+    /// binary file is named with a sentence and none of its bytes.
+    #[test]
+    fn a_pr_whose_diff_holds_binary_bytes_still_renders() {
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        state.set_diff_bytes(&mixed_diff());
+        let k = pages_kernel(&root, &store, &state);
+
+        let html = body(&source(&k, "urn:repo:demo:pr:3", &[("as", "text/html")]).unwrap());
+        let text = body(&source(&k, "urn:repo:demo:pr:3", &[]).unwrap());
+        let record = json(&k, "urn:repo:demo:pr:3", &[]);
+        let diff = record["diff"].as_str().unwrap();
+
+        // The ordinary file's diff, byte for byte, at the head of the diff.
+        assert!(diff.starts_with(DIFF), "{diff}");
+        assert!(text.contains(DIFF), "{text}");
+        // The binary file, by its path and a sentence, its bytes left out.
+        assert!(
+            diff.ends_with(
+                "+++ b/fixtures/secret.json\nBinary content, not shown: fixtures/secret.json\n"
+            ),
+            "{diff}"
+        );
+        assert!(
+            text.contains("Binary content, not shown: fixtures/secret.json"),
+            "{text}"
+        );
+        assert!(
+            html.contains("Binary content, not shown: fixtures/secret.json"),
+            "{html}"
+        );
+        assert!(html.contains("fn beta"), "{html}");
+        for face in [&html, &text, &diff.to_string()] {
+            assert!(
+                !face.contains('\u{fffd}'),
+                "a replacement character: {face}"
+            );
+            assert!(!face.contains("@@ -0,0 +1,2 @@"), "the binary hunk: {face}");
+            assert_no_raw_controls(face);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Point 3 of ledger #5208: a TEXT file holding ESC still shows its diff
+    /// on every face, the byte made visible, never raw.
+    #[test]
+    fn an_esc_byte_in_a_text_file_is_shown_escaped_on_every_face() {
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        state.set_diff(&format!(
+            "{DIFF}diff --git a/log.txt b/log.txt\n--- a/log.txt\n+++ b/log.txt\n\
+             @@ -1 +1 @@\n-plain\n+\x1b[31mred\x1b[0m\r\n"
+        ));
+        let k = pages_kernel(&root, &store, &state);
+        let html = body(&source(&k, "urn:repo:demo:pr:3", &[("as", "text/html")]).unwrap());
+        let text = body(&source(&k, "urn:repo:demo:pr:3", &[]).unwrap());
+        let diff = json(&k, "urn:repo:demo:pr:3", &[])["diff"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains(DIFF), "{text}");
+        for face in [&html, &text, &diff] {
+            assert!(face.contains("\\x1b[31mred\\x1b[0m\\r"), "{face}");
+            assert!(!face.contains("Binary content"), "{face}");
+            assert_no_raw_controls(face);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Point 4 of ledger #5208: neither the explanation nor the review sends
+    /// binary content to a model; the prompt names the file and says its
+    /// content was left out, and the ordinary file's diff still goes.
+    #[test]
+    fn the_explanation_and_review_never_send_binary_content() {
+        for (iri, reply) in [
+            ("urn:repo:demo:pr:3:explain", "This PR adds beta."),
+            ("urn:repo:demo:pr:3:review", TWO_FINDINGS),
+        ] {
+            let root = temp_dir();
+            let store = Arc::new(Store::new().unwrap());
+            let state = FakeRepo::new();
+            state.set_diff_bytes(&mixed_diff());
+            let log = Arc::new(Log::default());
+            let k = explain_kernel(&root, &store, &state, &log, reply);
+            json(&k, iri, &[]);
+            assert_eq!(log.count(), 1, "{iri}");
+            let (prompt, _, _) = log.last();
+            assert!(prompt.contains("+fn beta() {}"), "{iri}: {prompt}");
+            assert!(
+                prompt.contains(
+                    "Left out: these files hold binary content, which was not sent; only \
+                     their names are in the diff: fixtures/secret.json."
+                ),
+                "{iri}: {prompt}"
+            );
+            assert!(
+                prompt.contains("Binary content, not shown: fixtures/secret.json"),
+                "{iri}: {prompt}"
+            );
+            assert!(!prompt.contains("@@ -0,0 +1,2 @@"), "{iri}: {prompt}");
+            assert!(!prompt.contains('\u{fffd}'), "{iri}: {prompt}");
+            assert!(!prompt.contains("\\xff"), "{iri}: {prompt}");
+            assert_no_raw_controls(&prompt);
+            std::fs::remove_dir_all(&root).ok();
+        }
+        // A diff with no binary file: the prompt says nothing about leaving out.
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        let log = Arc::new(Log::default());
+        let k = explain_kernel(&root, &store, &state, &log, "This PR adds beta.");
+        json(&k, "urn:repo:demo:pr:3:explain", &[]);
+        assert!(!log.last().0.contains("Left out"), "{}", log.last().0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Point 5 of ledger #5208: an annotation made on a plain diff keeps its
+    /// content hash (the diff's text is unchanged, so nothing drifts), and an
+    /// annotation on an ordinary file in a mixed diff anchors.
+    #[test]
+    fn pr_annotations_keep_their_hash_and_anchor_beside_a_binary_file() {
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        let k = pages_kernel(&root, &store, &state);
+        let annotate = |id: &str| -> serde_json::Value {
+            let ack = issue(
+                &k,
+                Verb::Sink,
+                &format!("urn:iki:annotation:{id}"),
+                &[
+                    ("target", "urn:repo:demo:pr:3"),
+                    ("exact", "+fn beta() {}"),
+                    ("body", "the new entry point"),
+                    ("as", "application/json"),
+                ],
+                &cap(),
+            )
+            .unwrap();
+            serde_json::from_str(&body(&ack)).unwrap()
+        };
+
+        // The plain diff: the hash is the facade bytes' own, as before the fix.
+        let plain = annotate("plain-note");
+        assert_eq!(
+            plain["content_hash"],
+            annotate::content_hash(DIFF.as_bytes())
+        );
+        let rows = json(&k, "urn:repo:demo:annotations", &[]);
+        assert_eq!(rows[0]["reanchored"], false, "{rows}");
+        assert_eq!(rows[0]["orphaned"], false, "{rows}");
+
+        // A mixed diff: a new note on the ordinary file anchors on its line,
+        // and the page marks it.
+        state.set_diff_bytes(&mixed_diff());
+        let mixed = annotate("mixed-note");
+        assert_eq!(mixed["line"], 6, "{mixed}");
+        let rows = json(&k, "urn:repo:demo:annotations", &[]);
+        for row in rows.as_array().unwrap() {
+            assert_eq!(row["orphaned"], false, "{rows}");
+            assert_eq!(row["line"], 6, "{rows}");
+        }
+        let html = body(&source(&k, "urn:repo:demo:pr:3", &[("as", "text/html")]).unwrap());
+        assert!(html.contains("browse-line-annotated"), "{html}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// No face carries a raw control character but tab and newline.
+    fn assert_no_raw_controls(face: &str) {
+        let bad: Vec<char> = face
+            .chars()
+            .filter(|c| c.is_control() && *c != '\t' && *c != '\n')
+            .collect();
+        assert!(bad.is_empty(), "raw control characters {bad:?} in: {face}");
     }
 
     #[test]

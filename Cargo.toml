@@ -573,7 +573,10 @@ description = "Repository browsing as ikigai resources: per-root tree / file / g
 # post-index-change hook from `git status` / `git ls-files`. No API, resource, face or stored term moves.
 # 0.24.2 — PATCH (ledger #4372): optional arguments with invalid values now produce a named
 # refusal instead of silently selecting a default. No persisted state changes.
-version = "0.25.1"
+# 0.25.2 — PATCH (ledger #5208): a PR diff holding binary bytes renders, the binary file named and its
+# content left out, instead of refusing the whole PR. A diff without such bytes keeps its exact text and
+# content hash, so no annotation drifts. No API, resource or stored term moves.
+version = "0.25.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
