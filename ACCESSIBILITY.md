@@ -35,6 +35,11 @@ the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSIBILITY.md) (M
   links are out of the tab order (`tabindex="-1"`) and the `<pre>` takes focus instead
   (`tabindex="0"`), so a file is one tab stop and a keyboard can scroll a long line. The links
   stay links: a pointer clicks them and a screen reader lists them.
+- A pull request diff carries no raw control character but tab, newline and a CRLF line ending's
+  carriage return: any other, such as ESC or a lone carriage return, is shown escaped (`\x1b`,
+  `\r`). A file of binary content shows the text line "Binary content, not shown: name", with its
+  name decoded from git's quoted form and kept on one line, or "a file whose name could not be
+  read" in place of a name no header gives.
 - Annotation, machine-annotation and proposal marks differ by shape (●, ○, ◇), not by color alone,
   and each is named in words, its kind and its note (`aria-label="annotation: …"`), not by its
   glyph. The marks and the `L{n}` links in a card sit inside running text, so they are underlined.
@@ -148,6 +153,7 @@ From the axe runs above and from reading the source on 2026-10-15:
 | 2026-11-02 | Explain controls keep a 24 × 24 CSS pixel minimum after the layout reset (0.20.7, [PR 141](https://github.com/ikigai-rs/ikigai-browse/pull/141)). |
 | 2026-11-02 | Muted text by color, not opacity; the floor kept on line tints; one tab stop per file; marks named in words; in-text links underlined; fields labeled; navs named (0.20.6, [PR 140](https://github.com/ikigai-rs/ikigai-browse/pull/140)). |
 | 2026-11-12 | "How it is tested" as a Pass / Fail / Blocked table, each Pass re-run on main at `6f5e8f2`. |
+| 2026-12-22 | A binary file in a pull request diff is named in a text line, not shown; control characters but tab, newline and CRLF line endings escaped (0.25.2, [PR 168](https://github.com/ikigai-rs/ikigai-browse/pull/168)). |
 
 ## Contributing
 

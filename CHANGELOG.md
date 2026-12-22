@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.25.2
+
+- A pull request whose diff holds binary bytes renders again instead of being refused whole ("returned a non-UTF-8 diff"). A file whose changes are not UTF-8, or hold a NUL, keeps its header lines and shows "Binary content, not shown: path" in place of its content; every other file's diff is unchanged. The path is read from git's C-quoted form too (`"b/caf\303\251.json"` shows `café.json`), without the tab git adds after a name holding a space, and escaped so it stays on one line; a header that gives no name reads "a file whose name could not be read". A control character other than tab, newline and a carriage return ending a line (CRLF), such as ESC or a lone carriage return in a text file, is shown escaped (`\x1b`, `\r`) on every face; a diff whose only control characters are CRLF line endings is unchanged byte for byte. The PR explanation and review never send binary content to a model: the prompt names the file and says its content was left out. A diff without such bytes keeps exactly its text and content hash, so no annotation drifts (ledger #5208).
+
 ## 0.25.1
 
 - The repository pull request page can now reach older pull requests. A "Show more pull requests" button after the last row asks for twice as many, and the page says how many it is showing and when more are available. Past GitHub's 1,000-result search window, it says older pull requests may exist (ledger #4853).

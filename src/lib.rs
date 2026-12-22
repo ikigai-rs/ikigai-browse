@@ -250,6 +250,7 @@ mod layout;
 /// be a query, not a program. See the module docs.
 pub mod migrate;
 mod pr;
+mod pr_diff;
 /// What a model-backed control will cost before the click (the
 /// `explain-status`/`review-status` cost line) and what it is doing during the
 /// wait (a polite live region named by `hx-indicator`).
