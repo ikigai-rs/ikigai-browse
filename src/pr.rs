@@ -261,8 +261,9 @@ pub(crate) async fn diff_text(inv: &Invocation<'_>, root: &Path, n: u64) -> Resu
 
 /// The PR's diff made readable ([`readable_diff`], ledger #5208): a file of
 /// binary bytes no longer refuses the whole pull request. It is named, its
-/// content left out and its path listed in `withheld`; no raw control byte but
-/// tab and newline survives. A diff without such bytes is returned unchanged.
+/// content left out and its name listed in `withheld`; no raw control byte but
+/// tab, newline and a CRLF line ending survives. A diff without other control
+/// bytes is returned unchanged.
 async fn pr_diff(inv: &Invocation<'_>, root: &Path, n: u64) -> Result<ReadableDiff> {
     let repr = facade(inv, FACADE_DIFF, &[("pr", n.to_string()), dir_arg(root)]).await?;
     Ok(readable_diff(&repr.bytes))
@@ -3046,7 +3047,7 @@ mod tests {
         let state = FakeRepo::new();
         state.set_diff(&format!(
             "{DIFF}diff --git a/log.txt b/log.txt\n--- a/log.txt\n+++ b/log.txt\n\
-             @@ -1 +1 @@\n-plain\n+\x1b[31mred\x1b[0m\r\n"
+             @@ -1 +1 @@\n-plain\n+\x1b[31mred\r\x1b[0m\r\n"
         ));
         let k = pages_kernel(&root, &store, &state);
         let html = body(&source(&k, "urn:repo:demo:pr:3", &[("as", "text/html")]).unwrap());
@@ -3057,7 +3058,8 @@ mod tests {
             .to_string();
         assert!(text.contains(DIFF), "{text}");
         for face in [&html, &text, &diff] {
-            assert!(face.contains("\\x1b[31mred\\x1b[0m\\r"), "{face}");
+            // ESC and the CR inside the line are made visible.
+            assert!(face.contains("\\x1b[31mred\\r\\x1b[0m"), "{face}");
             assert!(!face.contains("Binary content"), "{face}");
             assert_no_raw_controls(face);
         }
@@ -3111,6 +3113,102 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A new binary file whose path git C-quoted (`café.json`, with a quoted
+    /// `"` and `\n` beside it), as gh's diff hands it over.
+    const QUOTED_BINARY_SECTION: &[u8] =
+        b"diff --git \"a/caf\\303\\251.json\" \"b/caf\\303\\251.json\"\n\
+          new file mode 100644\n\
+          --- /dev/null\n\
+          +++ \"b/caf\\303\\251.json\"\n\
+          @@ -0,0 +1 @@\n\
+          +\xff\xfe\x1b[31m\x9c\n\
+          diff --git \"a/say \\\"hi\\\"\\nnow.bin\" \"b/say \\\"hi\\\"\\nnow.bin\"\n\
+          new file mode 100644\n\
+          --- /dev/null\n\
+          +++ \"b/say \\\"hi\\\"\\nnow.bin\"\n\
+          @@ -0,0 +1 @@\n\
+          +\x00\x01\xff\n";
+
+    /// Rework of ledger #5208, points 1 and 4: the PR page names a binary
+    /// file with a quoted path by its decoded name, on one line, and leaves
+    /// the header lines as git wrote them.
+    #[test]
+    fn a_binary_file_with_a_quoted_path_is_named_decoded_on_the_page() {
+        let root = temp_dir();
+        let store = Arc::new(Store::new().unwrap());
+        let state = FakeRepo::new();
+        let mut diff = DIFF.as_bytes().to_vec();
+        diff.extend_from_slice(QUOTED_BINARY_SECTION);
+        state.set_diff_bytes(&diff);
+        let k = pages_kernel(&root, &store, &state);
+        let html = body(&source(&k, "urn:repo:demo:pr:3", &[("as", "text/html")]).unwrap());
+        let text = body(&source(&k, "urn:repo:demo:pr:3", &[]).unwrap());
+        let record = json(&k, "urn:repo:demo:pr:3", &[]);
+        let diff = record["diff"].as_str().unwrap();
+        assert!(diff.starts_with(DIFF), "{diff}");
+        assert!(
+            diff.contains("+++ \"b/caf\\303\\251.json\"\nBinary content, not shown: café.json\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("Binary content, not shown: say \"hi\"\\nnow.bin\n"),
+            "{diff}"
+        );
+        assert!(
+            text.contains("Binary content, not shown: café.json\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Binary content, not shown: say \"hi\"\\nnow.bin\n"),
+            "{text}"
+        );
+        assert!(
+            html.contains("Binary content, not shown: café.json"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Binary content, not shown: say &quot;hi&quot;\\nnow.bin\n"),
+            "{html}"
+        );
+        assert!(!html.contains("Binary content, not shown: <"), "{html}");
+        for face in [&html, &text, &diff.to_string()] {
+            assert!(!face.contains("not shown: \n"), "an empty name: {face}");
+            assert_no_raw_controls(face);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Rework of ledger #5208, point 4: the explanation and review prompts
+    /// name a binary file with a quoted path by its decoded name.
+    #[test]
+    fn the_prompts_name_a_quoted_binary_path_decoded() {
+        for (iri, reply) in [
+            ("urn:repo:demo:pr:3:explain", "This PR adds beta."),
+            ("urn:repo:demo:pr:3:review", TWO_FINDINGS),
+        ] {
+            let root = temp_dir();
+            let store = Arc::new(Store::new().unwrap());
+            let state = FakeRepo::new();
+            let mut diff = DIFF.as_bytes().to_vec();
+            diff.extend_from_slice(QUOTED_BINARY_SECTION);
+            state.set_diff_bytes(&diff);
+            let log = Arc::new(Log::default());
+            let k = explain_kernel(&root, &store, &state, &log, reply);
+            json(&k, iri, &[]);
+            let (prompt, _, _) = log.last();
+            assert!(
+                prompt.contains(
+                    "Left out: these files hold binary content, which was not sent; only \
+                     their names are in the diff: café.json, say \"hi\"\\nnow.bin."
+                ),
+                "{iri}: {prompt}"
+            );
+            assert!(!prompt.contains("\\xff"), "{iri}: {prompt}");
+            assert_no_raw_controls(&prompt);
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+
     /// Point 5 of ledger #5208: an annotation made on a plain diff keeps its
     /// content hash (the diff's text is unchanged, so nothing drifts), and an
     /// annotation on an ordinary file in a mixed diff anchors.
@@ -3162,11 +3260,20 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// No face carries a raw control character but tab and newline.
+    /// No face carries a raw control character but tab, newline and a
+    /// carriage return directly before a newline (a CRLF line ending).
     fn assert_no_raw_controls(face: &str) {
-        let bad: Vec<char> = face
-            .chars()
-            .filter(|c| c.is_control() && *c != '\t' && *c != '\n')
+        let chars: Vec<char> = face.chars().collect();
+        let bad: Vec<char> = chars
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                c.is_control()
+                    && **c != '\t'
+                    && **c != '\n'
+                    && !(**c == '\r' && chars.get(i + 1) == Some(&'\n'))
+            })
+            .map(|(_, c)| *c)
             .collect();
         assert!(bad.is_empty(), "raw control characters {bad:?} in: {face}");
     }
