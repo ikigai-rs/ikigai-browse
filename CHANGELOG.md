@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added the opt-in `gix-reads` feature and `Jailed::gix_repository`, the one function that opens a repository in-process through gitoxide for a browse root. It is no weaker than the hardened `git` CLI path: it discovers upward from the pinned root without reading any `GIT_*` variable, and refuses a bare repository, a repository not owned by the current user that no `safe.directory` names, object directories or alternates outside the repository, a `.git` file that is not a linked worktree, `include`/`includeIf` in the repository's configuration, symbolic links among the refs, and grafts. Rules and tests: `docs/research/gix-reads.md`, "Opening a repository for a browse root". No endpoint reads through it yet, and a default build adds no crate (ledger #4263).
 - Added an opt-in `gix-spike` status parity test comparing complete porcelain records for renames, submodules, sparse checkouts, ignored files, and a browse root below the worktree (ledger #4262). Default behavior is unchanged.
 
 ## 0.25.2

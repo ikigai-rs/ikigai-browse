@@ -24,6 +24,9 @@
 //! files can spell one), starts no fsmonitor or hook the repository's own
 //! configuration names, and drops inherited repository-selecting variables and
 //! GitHub tokens: see [`harden_git`] (ledgers #3492, #3988).
+//! Under the opt-in `gix-reads` feature, `Jailed::gix_repository` (the `gix_repo` submodule)
+//! is the one in-process repository open, under rules that keep it no weaker than that
+//! hardening (ledger #4263, `docs/research/gix-reads.md`).
 //! Platforms without the Unix handle-relative implementation refuse checkout
 //! access explicitly; they never fall back to pathname-based reads.
 
@@ -46,6 +49,13 @@ use crate::Entry;
 #[cfg(unix)]
 use crate::{bad_path, is_git_dir_name, Kind};
 use crate::{git_dir_refusal, lexical_jail, names_git_dir};
+
+/// The one in-process repository open (ledger #4263): [`Jailed::gix_repository`].
+#[cfg(all(unix, feature = "gix-reads"))]
+// No endpoint reads through it yet: the reads that replace a spawn (ledgers #4260, #4261) are
+// its first callers, and the first of them removes this allowance.
+#[cfg_attr(not(test), allow(dead_code))]
+mod gix_repo;
 
 /// A canonical path inside a configured root, judged by the jail. Its fields
 /// are private to this module, so a `Jailed` cannot be made from an arbitrary
@@ -731,7 +741,7 @@ mod tests {
     /// Git starts these through a shell, so the paths stay shell-plain (no
     /// `ThreadId(..)` as in [`scratch`]). Returns the base holding everything,
     /// the repository and the marker directory.
-    fn hooked_repository(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    pub(super) fn hooked_repository(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let base =
             std::env::temp_dir().join(format!("browse-checkout-{tag}-{}", std::process::id()));
@@ -773,7 +783,7 @@ mod tests {
 
     /// Make `a.txt` stat-dirty (same content, later mtime), so `git status`
     /// refreshes the index entry and writes the index back.
-    fn touch_tracked(root: &Path) {
+    pub(super) fn touch_tracked(root: &Path) {
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
         std::fs::File::options()
             .write(true)
@@ -783,7 +793,7 @@ mod tests {
             .unwrap();
     }
 
-    fn marks(dir: &Path) -> Vec<String> {
+    pub(super) fn marks(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
