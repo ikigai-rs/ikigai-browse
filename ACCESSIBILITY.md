@@ -116,6 +116,12 @@ target/browser-venv/bin/python tests/browser/explain-targets.py target/browse-pr
 Optional `--chromium PATH` uses an installed browser; `--host-css PATH` substitutes a full host
 stylesheet for the small gonk-default fixture.
 
+To check annotation reflow with the same environment and preview, run
+`target/browser-venv/bin/python tests/browser/annotation-reflow.py target/browse-preview.html`
+(optionally with `--chromium PATH`). It simulates orphaning on the file and finding panels,
+opens the revision forms, and checks the page, panel, and controls at 320 CSS pixels with
+16, 20, and 32 px root fonts. It tests a long unbroken quote, path (where shown), and note separately.
+
 **ikigai-ui's per-kind criteria.** This repository does not depend on `ikigai-ui` and relies on
 none of its per-kind accessibility criteria (`urn:iki:ui:criterion:kind:{kind}:target:{target}`):
 its fragments are not ikigai-ui kinds, so its tests verify none of their SEE checks, and their

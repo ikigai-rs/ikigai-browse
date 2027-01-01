@@ -1,10 +1,10 @@
 # Reading git in-process through gitoxide: a measured spike
 
-Ledger #2496. Status: research note, with a measurement example behind the opt-in `gix-spike`
-feature. Default behavior is unchanged: every browse endpoint still reads git through the hardened
-CLI in `src/checkout.rs`. Since ledger #4263 the library has one function that opens a repository
-through `gix`, behind the opt-in `gix-reads` feature, and no endpoint calls it yet (see "Opening a
-repository for a browse root" at the end).
+Ledger #2496. Status: research note. The measurement example and the kernel test (ledger #4259)
+use the opt-in `gix-spike` feature, which CI exercises. Default behavior is unchanged: every browse
+endpoint still reads git through the hardened CLI in `src/checkout.rs`. Since ledger #4263 the
+library has one function that opens a repository through `gix`, behind the opt-in `gix-reads`
+feature, and no endpoint calls it yet (see "Opening a repository for a browse root" at the end).
 
 ## Question
 
@@ -112,13 +112,10 @@ filters on success and gets `head: None`. gix's `head_id()` is an error, which a
      - Tree and file pages spawn no git, so they gain nothing.
      - Review judgment's three spawns are all object/ref reads, so it is where the order of
        magnitude is real: about 15 ms of fixed cost per judgment becomes under 1 ms.
-2. **Caching: object reads are immutable and only refs and the work tree are volatile. Not
-   tested.**
-   - The design is sound on its face: an object id names its content.
-   - The kernel-level proof the item asks for was not built in this spike. That proof is: read
-     through the kernel, commit to an unrelated branch, show the read stays cached, then commit
-     on the branch and show exactly its dependents recompute.
-   - It is a follow-up below. Nothing here should be read as evidence for it.
+2. **Caching by object ID and ref. Held for the kernel fixture** (ledger #4259).
+   The original spike did not measure this. The [follow-up test](#ref-scoped-invalidation)
+   covers immutable blobs, branch tips and two worktrees' HEADs. Working-tree reads remain
+   outside this result.
 3. **Structure: typed objects, ids, size known before reading. Held.**
    - `find_header(id).size()` gives a blob's size without reading its body. It matched
      `cat-file -s` everywhere and costs about half of a full read. That is enough to refuse an
@@ -143,6 +140,52 @@ filters on success and gets `head: None`. gix's `head_id()` is an error, which a
      paths.
    - The `safe.directory` / ownership class was not exercised here.
 
+## Ref-scoped invalidation
+
+[The integration test](../../tests/gix_ref_cache.rs) gives each branch a golden thread named
+for its full ref and each worktree a separate HEAD thread. The blob reader takes a fixed object
+ID and needs no ref thread. A composed view reads the topic tip and that original blob through
+the kernel. It inherits its dependencies from both reads. All return cacheable representations,
+and the test checks expiry and counts endpoint executions so identical bytes cannot hide a miss.
+
+Both branches start packed. The test checks the old cached answers after each attached commit
+but before processing notifications, then checks the new answers against Git. The same kernel
+serves the whole sequence.
+
+| Operation | Readers that ran again |
+|---|---|
+| Commit on unrelated main | Main tip and main HEAD |
+| Repack with `git pack-refs --all` | None |
+| Change the file and commit on topic in the linked worktree | Topic tip, linked HEAD and composed view |
+| Detach linked HEAD, then commit detached | Only linked HEAD on each change |
+| Detach main HEAD | Only main HEAD |
+| Delete packed-only main | Only main tip |
+
+An attached commit moves the shared branch ref and changes the ID returned by `head_id()`.
+The linked worktree's own `HEAD` file still says `ref: refs/heads/topic`. Its reader therefore
+depends on both the private file and the branch. Detaching drops the branch dependency.
+
+**Where extra work goes.** Cutting every ref on a `packed-refs` event made both tip readers,
+both HEAD readers and the view run again on a repack that changed no tip. The test watcher
+uses `notify` on the common Git directory tree to catch file replacements. On a loose ref
+event it checks that name. On a packed rewrite it checks both tracked names through gix,
+respecting loose overrides, and cuts only changed IDs (including deletion). It compares HEAD
+file contents independently. No extra endpoint ran in this sequence. A packed rewrite still
+costs a lookup per tracked branch. This fixture processes events after Git exits and does
+not establish freshness during concurrent writes or recovery from lost events.
+
+### Repeated view read
+
+I ran `cargo test --release --features gix-spike --test gix_ref_cache -- --nocapture`
+21 times, each with a fresh fixture, on an Apple M5 Pro running macOS 27.3.1, Rust 1.100.1,
+Git 2.54.0, gix 0.90.0 and ikigai-core 0.5.19. Median elapsed time for the same view request
+was **0.83 µs cached before the cut**, **141.21 µs recomputed** and **1.00 µs cached on the
+next read**. The first hit still returned the old tip. Recomputing opened the repository
+again for the topic lookup and reused the cached blob. The timer includes request construction,
+kernel dispatch and copying the answer. Git writes, notification delivery, watcher lookups and
+the cut are outside it. The assertions check values and execution counts, with no time limit
+on read performance.
+
 ## Recommendation
 
 - **Use gix for object and ref reads.** Move review judgment's history lookup (`rev-list --all
@@ -159,14 +202,11 @@ filters on success and gets `head: None`. gix's `head_id()` is an error, which a
   many reads per request or holds a repository open. Measure each caller's spawns per request
   first, the way the table above does for browse.
 - **Dependency cost:** budget for it. It is 79 crates, about 30 s of build and an MSRV floor of
-  1.88. Keep it behind a feature until the caching claim is proved.
+  1.88. Keep it behind a feature while evaluating production readers.
 
 ## Proposed follow-up items
 
-1. **Prove ref-scoped invalidation for gix reads through the kernel.** Write a test that reads a
-   blob by id and a ref through the kernel, commits to an unrelated branch (the read stays
-   cached), then commits on the read branch (exactly the ref's dependents recompute). The watcher
-   is on `.git/refs` and `packed-refs`, plus `HEAD` and the worktree's own `HEAD`.
+1. **Done in ledger #4259.** [Ref-scoped invalidation](#ref-scoped-invalidation) through the kernel.
 2. **Move review judgment's version lookup to gix behind a feature.** Replace `rev-list --all --
    <path>` and the two `cat-file --batch` spawns in `src/judge.rs` with gix reads. Keep the CLI
    path as the default, and add a parity test over the existing judge corpus.

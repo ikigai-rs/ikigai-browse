@@ -283,15 +283,17 @@ padding-left:.6rem;margin-top:1.25rem}\n\
 \
 /* Annotations: cards in reading order, then the create form. */\n\
 .browse-annotations{display:grid;gap:.75rem;margin-top:1.25rem}\n\
-.browse-annotation{border-left:3px solid var(--browse-rule);padding-left:.6rem}\n\
+/* Long quotes and paths must not set the minimum width of the grid. */\n\
+.browse-annotation{border-left:3px solid var(--browse-rule);padding-left:.6rem;\
+overflow-wrap:anywhere}\n\
 .browse-annotation-machine{border-left-color:var(--browse-machine)}\n\
 .browse-annotation-orphaned{color:var(--browse-muted)}\n\
 .browse-annotation-model,.browse-annotation-path{color:var(--browse-muted);font-size:.85em}\n\
 .browse-annotation-quote{margin:.15rem 0;padding-left:.5rem;\
 border-left:2px solid var(--browse-rule);font-style:italic;color:var(--browse-muted)}\n\
 .browse-annotation-body{margin:.25rem 0}\n\
-.browse-annotation-flag{font-size:.72em;white-space:nowrap;margin-left:.35rem;\
-padding:.05em .5em;border:1px solid var(--browse-flag);border-radius:999px;\
+.browse-annotation-flag{display:inline-block;font-size:.72em;white-space:normal;margin-left:.35rem;\
+padding:.05em .5em;border:1px solid var(--browse-flag);border-radius:.7em;\
 color:var(--browse-flag)}\n\
 /* A successful annotate (ledger #658): the note shown while the target's view\n\
    loads back, and the new card in that view, marked and focused. */\n\
@@ -382,6 +384,8 @@ margin:.25rem 0 .5rem 0}\n\
 /* A text field and its visible label (ledger #1653): the words above the\n\
    field, not a placeholder that goes when typing starts (SC 3.3.2). */\n\
 .browse-field{display:grid;gap:.2rem}\n\
+.browse-field input,.browse-field textarea,.browse-annotation select,\
+.browse-annotation button,.browse-annotate button{box-sizing:border-box;min-width:0;max-width:100%}\n\
 .browse-field input,.browse-field textarea{font:inherit;padding:.3rem}\n\
 .browse-annotate input,.browse-annotate textarea{font:inherit;padding:.3rem}\n\
 /* The submit is a real button and reads as one — only its placement is ours, so\n\
@@ -779,6 +783,29 @@ mod tests {
             "these selectors reach outside the browse markup and would restyle the door's \
              own page: {offenders:?}"
         );
+    }
+
+    // tests/browser/annotation-reflow.py measures the rendered panels at 320 CSS px.
+    #[test]
+    fn annotation_text_and_controls_can_shrink_in_the_grid() {
+        let rule = |selector: &str| {
+            LAYOUT_CSS
+                .split_once(&format!("{selector}{{"))
+                .unwrap_or_else(|| panic!("missing rule for {selector}"))
+                .1
+                .split_once('}')
+                .unwrap()
+                .0
+        };
+        assert!(rule(".browse-annotation").contains("overflow-wrap:anywhere"));
+        assert!(rule(".browse-annotation-flag").contains("white-space:normal"));
+        let controls = rule(
+            ".browse-field input,.browse-field textarea,.browse-annotation select,\
+             .browse-annotation button,.browse-annotate button",
+        );
+        for property in ["box-sizing:border-box", "min-width:0", "max-width:100%"] {
+            assert!(controls.contains(property), "missing {property}");
+        }
     }
 
     /// The posture rule survived the move out of `ikigai-web`, keyed on the
