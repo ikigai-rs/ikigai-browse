@@ -24,7 +24,7 @@
 //! files can spell one), starts no fsmonitor or hook the repository's own
 //! configuration names, and drops inherited repository-selecting variables and
 //! GitHub tokens: see [`harden_git`] (ledgers #3492, #3988).
-//! Under the opt-in `gix-reads` feature, `Jailed::gix_repository` (the `gix_repo` submodule)
+//! Under the opt-in `gix-reads` feature, `Jailed::with_gix_repository` (the `gix_repo` submodule)
 //! is the one in-process repository open, under rules that keep it no weaker than that
 //! hardening (ledger #4263, `docs/research/gix-reads.md`).
 //! Platforms without the Unix handle-relative implementation refuse checkout
@@ -50,7 +50,7 @@ use crate::Entry;
 use crate::{bad_path, is_git_dir_name, Kind};
 use crate::{git_dir_refusal, lexical_jail, names_git_dir};
 
-/// The one in-process repository open (ledger #4263): [`Jailed::gix_repository`].
+/// The one in-process repository open (ledger #4263): [`Jailed::with_gix_repository`].
 #[cfg(all(unix, feature = "gix-reads"))]
 // No endpoint reads through it yet: the reads that replace a spawn (ledgers #4260, #4261) are
 // its first callers, and the first of them removes this allowance.

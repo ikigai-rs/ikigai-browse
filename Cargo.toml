@@ -609,7 +609,7 @@ migrate = ["oxigraph/rocksdb"]
 # is how CI runs `gix-reads`'s tests without a workflow change; it adds no crate to the spike.
 gix-spike = ["dep:gix", "gix-reads"]
 # In-process git reads through gitoxide (ledger #4263, docs/research/gix-reads.md, "Opening a
-# repository for a browse root"): `Jailed::gix_repository` in `src/checkout/gix_repo.rs`, the ONE
+# repository for a browse root"): `Jailed::with_gix_repository` in `src/checkout/gix_repo.rs`, the ONE
 # function in this crate that opens a repository in-process, under the rules that keep it no
 # weaker than the hardened CLI path. Off by default, so a default build adds no crate. The reads
 # that replace a spawn (ledgers #4260, #4261) build on this feature, not on `gix-spike`.
