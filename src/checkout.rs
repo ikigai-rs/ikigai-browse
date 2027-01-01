@@ -288,6 +288,102 @@ impl Jailed {
         self.git_command()?.args(args).output()
     }
 
+    /// Git can silently skip missing rules and still exit successfully.
+    /// A sparse checkout reads skip-worktree .gitignore files from the
+    /// index. Status can also consult indexed attributes when rehashing.
+    pub(crate) fn check_index_rules(&self, include_attributes: bool) -> Result<Option<String>> {
+        // Only a partial clone can legitimately omit indexed objects. Ask Git
+        // for its effective config so includes and worktree config are honored.
+        let config = self
+            .git(&[
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^(extensions\.partialclone|remote\..*\.promisor)$",
+            ])
+            .map_err(|e| Error::Endpoint(format!("browse: git config: {e}")))?;
+        if !config.status.success() {
+            if config.status.code() == Some(1) {
+                return Ok(None);
+            }
+            return Err(Error::Endpoint(format!(
+                "browse: cannot read Git config: {}",
+                String::from_utf8_lossy(&config.stderr).trim()
+            )));
+        }
+        let may_have_missing_objects = config
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| {
+                let mut parts = entry.splitn(2, |&b| b == b'\n');
+                let key = parts.next().unwrap_or_default();
+                let Some(value) = parts.next() else {
+                    return true;
+                };
+                if key.eq_ignore_ascii_case(b"extensions.partialclone") {
+                    return true;
+                }
+                // Invalid values are treated conservatively as enabled. Git's
+                // accepted false spellings include zero, false, no, and off.
+                let value = String::from_utf8_lossy(value);
+                let value = value.trim();
+                !(value.eq_ignore_ascii_case("false")
+                    || value.eq_ignore_ascii_case("no")
+                    || value.eq_ignore_ascii_case("off")
+                    || value.parse::<i64>() == Ok(0))
+            });
+        if !may_have_missing_objects {
+            return Ok(None);
+        }
+        let mut args = vec![
+            "ls-files",
+            "-t",
+            "--stage",
+            "-z",
+            "--",
+            ":(top,glob)**/.gitignore",
+        ];
+        if include_attributes {
+            args.push(":(top,glob)**/.gitattributes");
+        }
+        let index = self
+            .git(&args)
+            .map_err(|e| Error::Endpoint(format!("browse: git ls-files: {e}")))?;
+        if !index.status.success() {
+            return Err(Error::Endpoint(format!(
+                "browse: cannot read indexed rules: {}",
+                String::from_utf8_lossy(&index.stderr).trim()
+            )));
+        }
+        let mut ids = String::new();
+        for entry in index.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            if entry.starts_with(b"S ") || entry.ends_with(b".gitattributes") {
+                // -t --stage spells each record "tag mode oid stage<TAB>path".
+                let id = entry
+                    .split(|&b| b == b' ')
+                    .nth(2)
+                    .ok_or_else(|| Error::Endpoint("browse: malformed git index entry".into()))?;
+                ids.push_str(&String::from_utf8_lossy(id));
+                ids.push('\n');
+            }
+        }
+        if !ids.is_empty() {
+            let checks = self
+                .git_batch(&["cat-file", "--batch-check"], ids)
+                .map_err(Error::Endpoint)?;
+            if let Some(line) = String::from_utf8_lossy(&checks)
+                .lines()
+                .find(|line| line.ends_with(" missing"))
+            {
+                return Ok(Some(format!(
+                    "browse: indexed Git rules are missing locally ({line})"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Run git here with `input` on its stdin, for the
     /// `--batch` commands, and collect its stdout (stderr is dropped).
     pub(crate) fn git_batch(
@@ -316,8 +412,14 @@ impl Jailed {
             .expect("stdout is piped")
             .read_to_end(&mut out)
             .map_err(|e| format!("git output: {e}"))?;
-        let _ = writer.join();
-        child.wait().map_err(|e| format!("git: {e}"))?;
+        let written = writer.join();
+        let status = child.wait().map_err(|e| format!("git: {e}"))?;
+        if !status.success() {
+            return Err(format!("git {} failed ({status})", args.join(" ")));
+        }
+        written
+            .map_err(|_| "git input thread failed")?
+            .map_err(|e| format!("git input: {e}"))?;
         Ok(out)
     }
 }
@@ -359,7 +461,7 @@ const TOKEN_ENV: &[&str] = &[
 ///   `$GIT_DIR/hooks` alike (ledger #3988).
 ///
 /// Every spawn browse makes is a read (`status`, `rev-parse`, `ls-files`,
-/// `rev-list`, `cat-file --batch[-check]`), so none needs a hook or an
+/// `rev-list`, `ls-tree`, `cat-file --batch[-check]`), so none needs a hook or an
 /// fsmonitor. Both settings reach the git a `status` starts in each submodule,
 /// since the command scope is carried in the environment.
 const PROTECTED_CONFIG: &[(&str, &str)] = &[
@@ -371,6 +473,12 @@ const PROTECTED_CONFIG: &[(&str, &str)] = &[
 /// Keep repository content, the repository's own configuration and the host's
 /// inherited environment from choosing what browse's git reads or runs
 /// (ledgers #3492, #3988).
+///
+/// In a partial clone a page view or resource read must answer from what the
+/// clone holds. Fetching a missing object would depend on the network and the
+/// remote and change the repository on disk. Override inherited values with
+/// `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none` to block transports
+/// even on Git before 2.45, which ignores the first setting.
 ///
 /// MIRRORS ikigai-repo PR 31 (`refuse_implicit_bare` and its `REPOSITORY_ENV` /
 /// `TOKEN_ENV`), which exposes no helper to reuse; the two copies must move
@@ -387,6 +495,9 @@ const PROTECTED_CONFIG: &[(&str, &str)] = &[
 /// name is the repository's own, so no fixed key turns it off, and git-lfs
 /// repositories need it for a correct status.
 fn harden_git(command: &mut Command) {
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none");
     for name in REPOSITORY_ENV.iter().chain(TOKEN_ENV) {
         command.env_remove(name);
     }
@@ -682,10 +793,11 @@ mod tests {
             .unwrap()
             .status
             .success());
-        assert!(top
-            .git_batch(&["rev-parse", "--is-inside-work-tree"], String::new())
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            top.git_batch(&["rev-parse", "--is-inside-work-tree"], String::new())
+                .unwrap_err(),
+            "git rev-parse --is-inside-work-tree failed (exit status: 128)"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -714,8 +826,98 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
-    /// Every argument vector browse passes to [`Jailed::git`] or
-    /// [`Jailed::git_batch`]: `git_state` (lib.rs), `git_ignored` (hash.rs),
+    #[test]
+    fn git_reads_override_inherited_fetch_settings() {
+        let mut command = Command::new("git");
+        command
+            .env("GIT_NO_LAZY_FETCH", "0")
+            .env("GIT_ALLOW_PROTOCOL", "file:https");
+        harden_git(&mut command);
+        for (key, value) in [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")] {
+            assert!(command
+                .get_envs()
+                .any(|(k, v)| k == key && v == Some(value.as_ref())));
+        }
+    }
+
+    #[test]
+    fn missing_sparse_ignore_rules_do_not_report_ignored_files_as_visible() {
+        let base = scratch("sparse-ignore");
+        setup_git(&base, &["init", "source"]);
+        let source = base.join("source");
+        setup_git(&source, &["config", "uploadpack.allowFilter", "true"]);
+        std::fs::write(source.join(".gitignore"), "ignored\n").unwrap();
+        setup_git(&source, &["add", ".gitignore"]);
+        setup_git(&source, &["commit", "-m", "ignore"]);
+        let url = format!("file://{}", source.display());
+        setup_git(
+            &base,
+            &[
+                "clone",
+                "--filter=blob:none",
+                "--no-checkout",
+                &url,
+                "partial",
+            ],
+        );
+        let partial = base.join("partial");
+        setup_git(&partial, &["read-tree", "HEAD"]);
+        setup_git(&partial, &["update-index", "--skip-worktree", ".gitignore"]);
+        std::fs::write(partial.join("ignored"), "data").unwrap();
+        let root = Jailed::root(&partial).unwrap();
+        assert!(!matches!(root.check_index_rules(false), Ok(None)));
+        setup_git(&partial, &["config", "remote.origin.promisor", "false"]);
+        assert!(root.check_index_rules(false).unwrap().is_none());
+        setup_git(&partial, &["config", "extensions.partialClone", "origin"]);
+        assert!(!matches!(root.check_index_rules(false), Ok(None)));
+        setup_git(&partial, &["config", "--unset", "extensions.partialClone"]);
+        setup_git(&partial, &["config", "remote.origin.promisor", "true"]);
+        let rule_check = root.check_index_rules(false);
+        let status = root
+            .git(&["status", "--porcelain", "-z", "--", "."])
+            .unwrap();
+        let state_error = crate::git_state(&partial).err().unwrap();
+        if status.status.success() {
+            let expected = match root.check_index_rules(true) {
+                Ok(Some(missing)) => Error::Endpoint(missing),
+                Err(error) => error,
+                Ok(None) => panic!("the indexed rule is absent"),
+            };
+            assert_eq!(state_error.to_string(), expected.to_string());
+        } else {
+            assert!(
+                state_error.to_string().contains("git status"),
+                "{state_error}"
+            );
+        }
+        let listing = root
+            .git(&[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ])
+            .unwrap();
+        let hash = crate::hash::hash_of(&partial, "", &crate::hash::default_ignore());
+        if listing.status.success() && matches!(rule_check, Ok(Some(_))) {
+            let error = hash.unwrap_err();
+            assert!(error.to_string().contains("missing"), "{error}");
+        } else {
+            // Some Git versions fail the listing itself on the missing rule.
+            // The listing's longstanding fallback applies to any failure.
+            assert!(hash.is_ok(), "{hash:?}");
+        }
+        assert!(!root
+            .git(&["cat-file", "-e", "HEAD:.gitignore"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Argument vectors for `git_state` (lib.rs), `git_ignored` (hash.rs),
     /// `history` and the reviewed-version lookup (judge.rs).
     const READ_SPAWNS: &[&[&str]] = &[
         &["status", "--porcelain", "-z", "--", "."],
@@ -730,6 +932,31 @@ mod tests {
             "--directory",
         ],
         &["rev-list", "--all", "--", "a.txt"],
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "HEAD",
+            "--",
+            "a.txt",
+        ],
+        &[
+            "ls-files",
+            "-t",
+            "--stage",
+            "-z",
+            "--",
+            ":(top,glob)**/.gitignore",
+        ],
+        &[
+            "ls-files",
+            "-t",
+            "--stage",
+            "-z",
+            "--",
+            ":(top,glob)**/.gitignore",
+            ":(top,glob)**/.gitattributes",
+        ],
     ];
 
     /// A repository whose OWN `.git/config` (not tracked content: whoever can

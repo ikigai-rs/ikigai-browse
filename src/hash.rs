@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use ikigai_core::{ArgSpec, Description, FnEndpoint, Invocation, Result, Verb};
+use ikigai_core::{ArgSpec, Description, Error, FnEndpoint, Invocation, Result, Verb};
 
 use crate::checkout::Jailed;
 use crate::file_read::MAX_FILE_BYTES;
@@ -74,11 +74,11 @@ fn hash_file(path: &Jailed) -> Result<String> {
 ///
 /// Asked of git rather than matched here, through the same hardened
 /// invocation every browse git run uses ([`Jailed::git`]). A root that is not
-/// in a work tree, or a host without git, gets the empty set: the name policy
+/// in a work tree, or any failed git listing, gets the empty set: the name policy
 /// ([`default_ignore`]) still applies. When `dir` is itself ignored git
 /// answers `./` alone, which is dropped, so hashing an ignored directory by
 /// its own path still describes its contents.
-pub(crate) fn git_ignored(dir: &Jailed) -> BTreeSet<String> {
+pub(crate) fn git_ignored(dir: &Jailed) -> Result<BTreeSet<String>> {
     let args = [
         "ls-files",
         "-z",
@@ -87,19 +87,23 @@ pub(crate) fn git_ignored(dir: &Jailed) -> BTreeSet<String> {
         "--exclude-standard",
         "--directory",
     ];
-    let Ok(out) = dir.git(&args) else {
-        return BTreeSet::new();
+    let out = match dir.git(&args) {
+        Ok(out) if out.status.success() => out,
+        _ => return Ok(BTreeSet::new()),
     };
-    if !out.status.success() {
-        return BTreeSet::new();
+    // A failed check is inconclusive; only a positively identified missing
+    // rule makes the listing unsafe to use.
+    if let Ok(Some(missing)) = dir.check_index_rules(false) {
+        return Err(Error::Endpoint(missing));
     }
-    out.stdout
+    Ok(out
+        .stdout
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
         .map(|path| path.trim_end_matches('/'))
         .filter(|path| !path.is_empty() && *path != ".")
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 /// The child-hash column for a file over [`MAX_FILE_BYTES`]: its size. It is
@@ -163,7 +167,7 @@ fn hash_dir(
 pub(crate) fn hash_of(root: &Path, rel: &str, ignore: &BTreeSet<String>) -> Result<String> {
     let target = resolve(root, rel)?;
     if target.is_dir() {
-        hash_dir(&target, ignore, &git_ignored(&target), "")
+        hash_dir(&target, ignore, &git_ignored(&target)?, "")
     } else {
         hash_file(&target)
     }

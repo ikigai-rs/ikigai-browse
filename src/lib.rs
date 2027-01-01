@@ -2745,6 +2745,9 @@ fn git_state(root: &Path) -> Result<GitState> {
             stderr.trim()
         )));
     }
+    if let Some(missing) = root.check_index_rules(true)? {
+        return Err(Error::Endpoint(missing));
+    }
     // Porcelain paths are relative to the WORK TREE's top, whatever `-C`
     // says; the root's own place in it is `--show-prefix` (`""` at the top,
     // else `sub/dir/`).

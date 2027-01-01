@@ -1305,7 +1305,7 @@ impl ExplainEndpoint {
         provider: &str,
     ) -> Result<String> {
         let config = &self.config;
-        let git_ignored = crate::hash::git_ignored(target);
+        let git_ignored = crate::hash::git_ignored(target)?;
         let tree = inv.source(&parse_iri(&tree_iri(repo, rel))?).await?;
         let listing = String::from_utf8_lossy(&tree.bytes).to_string();
         let mut kept: Vec<(String, String)> = Vec::new(); // (name, kind)
