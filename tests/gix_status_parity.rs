@@ -146,7 +146,7 @@ fn gix_records(root: &Path, pathspec: Option<&str>) -> Vec<Record> {
                     ),
                 };
                 let record = records.entry(path.clone()).or_insert(Record {
-                    xy: [b' ', b' '],
+                    xy: *b"  ",
                     path,
                     source: None,
                 });
@@ -171,12 +171,12 @@ fn gix_records(root: &Path, pathspec: Option<&str>) -> Vec<Record> {
                     }
                 }
                 let record = records.entry(path.clone()).or_insert(Record {
-                    xy: [b' ', b' '],
+                    xy: *b"  ",
                     path,
                     source: None,
                 });
                 if y == b'?' {
-                    record.xy = [b'?', b'?'];
+                    record.xy = *b"??";
                 } else {
                     record.xy[1] = y;
                 }
