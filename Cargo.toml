@@ -605,8 +605,15 @@ migrate = ["oxigraph/rocksdb"]
 # Research spike only (ledger #2496, docs/research/gix-reads.md): builds the
 # `gix-read-spike` example, which times browse's git reads in-process through
 # gitoxide against the git CLI. No library code uses it; default behavior is
-# unchanged.
-gix-spike = ["dep:gix"]
+# unchanged. It turns on `gix-reads` (below) too: CI's job already builds this feature, so that
+# is how CI runs `gix-reads`'s tests without a workflow change; it adds no crate to the spike.
+gix-spike = ["dep:gix", "gix-reads"]
+# In-process git reads through gitoxide (ledger #4263, docs/research/gix-reads.md, "Opening a
+# repository for a browse root"): `Jailed::with_gix_repository` in `src/checkout/gix_repo.rs`, the ONE
+# function in this crate that opens a repository in-process, under the rules that keep it no
+# weaker than the hardened CLI path. Off by default, so a default build adds no crate. The reads
+# that replace a spawn (ledgers #4260, #4261) build on this feature, not on `gix-spike`.
+gix-reads = ["dep:gix"]
 
 # The migration binary is gated: a default `cargo build` of this crate must
 # stay pure-Rust (the same reason syntect uses fancy-regex and the hash is
