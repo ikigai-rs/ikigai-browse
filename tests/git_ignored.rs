@@ -283,3 +283,34 @@ fn a_root_with_nothing_ignored_hashes_as_before() {
         std::fs::remove_dir_all(root).ok();
     }
 }
+
+#[test]
+fn broken_gitfile_still_lists_and_hashes() {
+    let root = scratch();
+    write(&root, ".git", "gitdir: nowhere\n");
+    write(&root, "visible.txt", "visible\n");
+    let k = kernel(&root, &Arc::new(Prompts::default()));
+    let listing = source(&k, "urn:repo:demo:tree").unwrap();
+    assert!(listing.contains("visible.txt"), "{listing}");
+    assert_eq!(
+        source(&k, "urn:repo:demo:hash").unwrap(),
+        dir_hash(&[("visible.txt", "f", &file_hash(b"visible\n"))])
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn invalid_git_config_still_lists_and_hashes() {
+    let root = scratch();
+    git(&root, &["init", "-q"]);
+    write(&root, ".git/config", "[broken\n");
+    write(&root, "visible.txt", "visible\n");
+    let k = kernel(&root, &Arc::new(Prompts::default()));
+    let listing = source(&k, "urn:repo:demo:tree").unwrap();
+    assert!(listing.contains("visible.txt"), "{listing}");
+    assert_eq!(
+        source(&k, "urn:repo:demo:hash").unwrap(),
+        dir_hash(&[("visible.txt", "f", &file_hash(b"visible\n"))])
+    );
+    std::fs::remove_dir_all(root).ok();
+}

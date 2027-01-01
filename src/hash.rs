@@ -74,7 +74,7 @@ fn hash_file(path: &Jailed) -> Result<String> {
 ///
 /// Asked of git rather than matched here, through the same hardened
 /// invocation every browse git run uses ([`Jailed::git`]). A root that is not
-/// in a work tree, or a host without git, gets the empty set: the name policy
+/// in a work tree, or any failed git listing, gets the empty set: the name policy
 /// ([`default_ignore`]) still applies. When `dir` is itself ignored git
 /// answers `./` alone, which is dropped, so hashing an ignored directory by
 /// its own path still describes its contents.
@@ -88,21 +88,14 @@ pub(crate) fn git_ignored(dir: &Jailed) -> Result<BTreeSet<String>> {
         "--directory",
     ];
     let out = match dir.git(&args) {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(Error::Endpoint(format!("browse: could not run git: {e}"))),
+        Ok(out) if out.status.success() => out,
+        _ => return Ok(BTreeSet::new()),
     };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("not a git repository") {
-            return Ok(BTreeSet::new());
-        }
-        return Err(Error::Endpoint(format!(
-            "browse: git ls-files: {}",
-            stderr.trim()
-        )));
+    // A failed check is inconclusive; only a positively identified missing
+    // rule makes the listing unsafe to use.
+    if let Ok(Some(missing)) = dir.check_index_rules(false) {
+        return Err(Error::Endpoint(missing));
     }
-    dir.check_index_rules(false)?;
     Ok(out
         .stdout
         .split(|byte| *byte == 0)

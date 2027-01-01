@@ -2394,7 +2394,9 @@ fn recover_version(
     // `rev:./path` is relative to the root, which may sit below the work
     // tree's top; a plain `rev:path` would be read from the top.
     let specs: String = commits.iter().map(|c| format!("{c}:./{rel}\n")).collect();
-    let checks = batch(&["cat-file", "--batch-check"], specs).map_err(Unjudgeable::transient)?;
+    let checks = batch(&["cat-file", "--batch-check"], specs).map_err(|error| {
+        Unjudgeable::transient(format!("{error}; objects may be missing locally"))
+    })?;
     let mut blobs: Vec<(String, String)> = Vec::new();
     let mut missing = Vec::new();
     let checks = String::from_utf8_lossy(&checks);

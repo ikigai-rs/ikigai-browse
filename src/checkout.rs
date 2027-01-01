@@ -291,7 +291,51 @@ impl Jailed {
     /// Git can silently skip missing rules and still exit successfully.
     /// A sparse checkout reads skip-worktree .gitignore files from the
     /// index. Status can also consult indexed attributes when rehashing.
-    pub(crate) fn check_index_rules(&self, include_attributes: bool) -> Result<()> {
+    pub(crate) fn check_index_rules(&self, include_attributes: bool) -> Result<Option<String>> {
+        // Only a partial clone can legitimately omit indexed objects. Ask Git
+        // for its effective config so includes and worktree config are honored.
+        let config = self
+            .git(&[
+                "config",
+                "--null",
+                "--get-regexp",
+                r"^(extensions\.partialclone|remote\..*\.promisor)$",
+            ])
+            .map_err(|e| Error::Endpoint(format!("browse: git config: {e}")))?;
+        if !config.status.success() {
+            if config.status.code() == Some(1) {
+                return Ok(None);
+            }
+            return Err(Error::Endpoint(format!(
+                "browse: cannot read Git config: {}",
+                String::from_utf8_lossy(&config.stderr).trim()
+            )));
+        }
+        let may_have_missing_objects = config
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .any(|entry| {
+                let mut parts = entry.splitn(2, |&b| b == b'\n');
+                let key = parts.next().unwrap_or_default();
+                let Some(value) = parts.next() else {
+                    return true;
+                };
+                if key.eq_ignore_ascii_case(b"extensions.partialclone") {
+                    return true;
+                }
+                // Invalid values are treated conservatively as enabled. Git's
+                // accepted false spellings include zero, false, no, and off.
+                let value = String::from_utf8_lossy(value);
+                let value = value.trim();
+                !(value.eq_ignore_ascii_case("false")
+                    || value.eq_ignore_ascii_case("no")
+                    || value.eq_ignore_ascii_case("off")
+                    || value.parse::<i64>() == Ok(0))
+            });
+        if !may_have_missing_objects {
+            return Ok(None);
+        }
         let mut args = vec![
             "ls-files",
             "-t",
@@ -332,12 +376,12 @@ impl Jailed {
                 .lines()
                 .find(|line| line.ends_with(" missing"))
             {
-                return Err(Error::Endpoint(format!(
+                return Ok(Some(format!(
                     "browse: indexed Git rules are missing locally ({line})"
                 )));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Run git here with `input` on its stdin, for the
@@ -821,11 +865,49 @@ mod tests {
         setup_git(&partial, &["update-index", "--skip-worktree", ".gitignore"]);
         std::fs::write(partial.join("ignored"), "data").unwrap();
         let root = Jailed::root(&partial).unwrap();
-        for error in [
-            crate::git_state(&partial).err().unwrap(),
-            crate::hash::hash_of(&partial, "", &crate::hash::default_ignore()).unwrap_err(),
-        ] {
+        assert!(!matches!(root.check_index_rules(false), Ok(None)));
+        setup_git(&partial, &["config", "remote.origin.promisor", "false"]);
+        assert!(root.check_index_rules(false).unwrap().is_none());
+        setup_git(&partial, &["config", "extensions.partialClone", "origin"]);
+        assert!(!matches!(root.check_index_rules(false), Ok(None)));
+        setup_git(&partial, &["config", "--unset", "extensions.partialClone"]);
+        setup_git(&partial, &["config", "remote.origin.promisor", "true"]);
+        let rule_check = root.check_index_rules(false);
+        let status = root
+            .git(&["status", "--porcelain", "-z", "--", "."])
+            .unwrap();
+        let state_error = crate::git_state(&partial).err().unwrap();
+        if status.status.success() {
+            let expected = match root.check_index_rules(true) {
+                Ok(Some(missing)) => Error::Endpoint(missing),
+                Err(error) => error,
+                Ok(None) => panic!("the indexed rule is absent"),
+            };
+            assert_eq!(state_error.to_string(), expected.to_string());
+        } else {
+            assert!(
+                state_error.to_string().contains("git status"),
+                "{state_error}"
+            );
+        }
+        let listing = root
+            .git(&[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ])
+            .unwrap();
+        let hash = crate::hash::hash_of(&partial, "", &crate::hash::default_ignore());
+        if listing.status.success() && matches!(rule_check, Ok(Some(_))) {
+            let error = hash.unwrap_err();
             assert!(error.to_string().contains("missing"), "{error}");
+        } else {
+            // Some Git versions fail the listing itself on the missing rule.
+            // The listing's longstanding fallback applies to any failure.
+            assert!(hash.is_ok(), "{hash:?}");
         }
         assert!(!root
             .git(&["cat-file", "-e", "HEAD:.gitignore"])
