@@ -186,3 +186,23 @@ filters on success and gets `head: None`. gix's `head_id()` is an error, which a
    bare repository, and environment overrides. That way it is no weaker than `harden_git`.
 7. **Count git spawns per request in ikigai-repo and other history readers.** Repeat this note's
    spawn census for each candidate caller before deciding whether its reads should follow.
+
+## Status porcelain parity follow-up (ledger #4262)
+
+`cargo test --features gix-spike --test gix_status_parity` compares complete
+porcelain-v1 records, including both status columns and rename source and destination,
+against `git status --porcelain -z -- .`. Each fixture checks Git's expected bytes first,
+then compares records without relying on output order. The test-only adapter combines
+gix's tree/index and index/worktree changes; it is not a production implementation.
+
+| Fixture | Result |
+|---|---|
+| Staged rename with an additional worktree edit, and unstaged rename | Same |
+| Dirty submodule | Same |
+| Submodule at a new commit | Same |
+| Cone sparse checkout | Same |
+| Ignored files and a modified tracked file matching an ignore rule | Same |
+| Browse root below the worktree, with changes inside and outside | Same |
+
+These fixtures are a gate for a future status implementation, not proof of parity for
+all Git configurations, conflicts, pathspecs, or file types. No default code path changes.

@@ -9,14 +9,14 @@
 //! transaction, all-or-nothing) over the host's shared store, and
 //! `ikigai-store` binds `urn:iki:store:update` / `urn:iki:store:graph-update`
 //! over the persistent one — the dev server and gonk respectively. So the
-//! in-place moves below, [`plan`](crate::migrate::plan) and
-//! [`plan_into_graph`](crate::migrate::plan_into_graph), ARE now one
+//! in-place moves below, [`plan`] and
+//! [`plan_into_graph`], ARE now one
 //! `DELETE … INSERT … WHERE` against a host that binds a writing verb over the
 //! browse store, and the binary that runs them is a convenience rather than a
 //! necessity. Retiring it is a real option, not a hypothetical one.
 //!
 //! What the writing verb does NOT give, and why
-//! [`plan_transfer`](crate::migrate::plan_transfer) below is
+//! [`plan_transfer`] below is
 //! still a program:
 //!
 //! - **One endpoint writes ONE store.** The cross-store move reads a store one
@@ -67,7 +67,7 @@
 //! plasma, 28 and 14 references respectively. A subject-only rewrite leaves
 //! every one of them aimed at an IRI that no longer exists, which is a worse
 //! store than the one it started from: the annotations are visible and their
-//! selectors are gone. [`Scope::SubjectOnly`](crate::migrate::Scope::SubjectOnly) exists so the test suite can
+//! selectors are gone. [`Scope::SubjectOnly`] exists so the test suite can
 //! produce that failure on purpose rather than trusting a comment about it.
 //!
 //! ## Counts, and what PASS means
@@ -83,7 +83,7 @@
 //! | `new_prefix` | quads touching the new prefix — must reach the old's former count |
 //! | `dangling_selectors` | `oa:hasSelector` objects not under the new prefix — must reach 0 |
 //!
-//! See [`Counts::passed`](crate::migrate::Counts::passed).
+//! See [`Counts::passed`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
