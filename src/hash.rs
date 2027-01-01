@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use ikigai_core::{ArgSpec, Description, FnEndpoint, Invocation, Result, Verb};
+use ikigai_core::{ArgSpec, Description, Error, FnEndpoint, Invocation, Result, Verb};
 
 use crate::checkout::Jailed;
 use crate::file_read::MAX_FILE_BYTES;
@@ -78,7 +78,7 @@ fn hash_file(path: &Jailed) -> Result<String> {
 /// ([`default_ignore`]) still applies. When `dir` is itself ignored git
 /// answers `./` alone, which is dropped, so hashing an ignored directory by
 /// its own path still describes its contents.
-pub(crate) fn git_ignored(dir: &Jailed) -> BTreeSet<String> {
+pub(crate) fn git_ignored(dir: &Jailed) -> Result<BTreeSet<String>> {
     let args = [
         "ls-files",
         "-z",
@@ -87,19 +87,30 @@ pub(crate) fn git_ignored(dir: &Jailed) -> BTreeSet<String> {
         "--exclude-standard",
         "--directory",
     ];
-    let Ok(out) = dir.git(&args) else {
-        return BTreeSet::new();
+    let out = match dir.git(&args) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(Error::Endpoint(format!("browse: could not run git: {e}"))),
     };
     if !out.status.success() {
-        return BTreeSet::new();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("not a git repository") {
+            return Ok(BTreeSet::new());
+        }
+        return Err(Error::Endpoint(format!(
+            "browse: git ls-files: {}",
+            stderr.trim()
+        )));
     }
-    out.stdout
+    dir.check_index_rules(false)?;
+    Ok(out
+        .stdout
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
         .map(|path| path.trim_end_matches('/'))
         .filter(|path| !path.is_empty() && *path != ".")
         .map(str::to_string)
-        .collect()
+        .collect())
 }
 
 /// The child-hash column for a file over [`MAX_FILE_BYTES`]: its size. It is
@@ -163,7 +174,7 @@ fn hash_dir(
 pub(crate) fn hash_of(root: &Path, rel: &str, ignore: &BTreeSet<String>) -> Result<String> {
     let target = resolve(root, rel)?;
     if target.is_dir() {
-        hash_dir(&target, ignore, &git_ignored(&target), "")
+        hash_dir(&target, ignore, &git_ignored(&target)?, "")
     } else {
         hash_file(&target)
     }

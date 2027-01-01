@@ -2372,10 +2372,10 @@ fn minted_offset(text: &str, pass: &str, exact: &str, id: &str) -> Option<u64> {
 
 /// One version of `rel` from the repository's git history, found by the
 /// sha256 of its bytes, with a commit that carries it — `Ok(None)` when no
-/// commit does, `Err(why)` when the history cannot be read at all. Two `git`
+/// commit does, `Err(why)` when the search is incomplete. Two `git`
 /// processes stream the work (one `cat-file --batch-check` over every commit
 /// that touched the path, one `cat-file --batch` over the distinct blobs),
-/// never one per version.
+/// with a tree lookup only to disambiguate a missing reply from a deletion.
 fn recover_version(
     root: &Path,
     rel: &str,
@@ -2396,17 +2396,28 @@ fn recover_version(
     let specs: String = commits.iter().map(|c| format!("{c}:./{rel}\n")).collect();
     let checks = batch(&["cat-file", "--batch-check"], specs).map_err(Unjudgeable::transient)?;
     let mut blobs: Vec<(String, String)> = Vec::new();
-    for (commit, line) in commits.iter().zip(String::from_utf8_lossy(&checks).lines()) {
+    let mut missing = Vec::new();
+    let checks = String::from_utf8_lossy(&checks);
+    let mut lines = checks.lines();
+    for commit in &commits {
+        let line = lines
+            .next()
+            .ok_or_else(|| Unjudgeable::transient("git cat-file: incomplete version list"))?;
+        if line.ends_with(" missing") {
+            missing.push(commit);
+            continue;
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() == 3 && parts[1] == "blob" && blobs.iter().all(|(b, _)| b != parts[0]) {
             blobs.push((parts[0].to_string(), commit.clone()));
         }
     }
-    if blobs.is_empty() {
-        return Ok(None);
-    }
     let input: String = blobs.iter().map(|(b, _)| format!("{b}\n")).collect();
-    let out = batch(&["cat-file", "--batch"], input).map_err(Unjudgeable::transient)?;
+    let out = if blobs.is_empty() {
+        Vec::new()
+    } else {
+        batch(&["cat-file", "--batch"], input).map_err(Unjudgeable::transient)?
+    };
     let mut reader = std::io::Cursor::new(out);
     for (_, commit) in &blobs {
         let mut header = String::new();
@@ -2415,7 +2426,13 @@ fn recover_version(
             .map_err(|e| Unjudgeable::transient(e.to_string()))?
             == 0
         {
-            break;
+            return Err(Unjudgeable::transient("git cat-file: incomplete blob data"));
+        }
+        if header.trim_end().ends_with(" missing") {
+            return Err(Unjudgeable::transient(format!(
+                "git cat-file: {}",
+                header.trim_end()
+            )));
         }
         let size: usize = header
             .split_whitespace()
@@ -2438,6 +2455,21 @@ fn recover_version(
                 Ok(text) => Ok(Some((text, commit.clone()))),
                 Err(_) => Err(Unjudgeable::lasting("the reviewed version is not UTF-8")),
             };
+        }
+    }
+    // A deleted path and a promised blob both get "missing", even on exit
+    // zero. Only conclude that no version matches if the trees confirm the
+    // absences. A gitlink names a commit in another repository, not a file.
+    for commit in missing {
+        let entry = root
+            .git(&["--literal-pathspecs", "ls-tree", "-z", commit, "--", rel])
+            .map_err(|e| Unjudgeable::transient(format!("git ls-tree: {e}")))?;
+        if !entry.status.success()
+            || (!entry.stdout.is_empty() && !entry.stdout.starts_with(b"160000 "))
+        {
+            return Err(Unjudgeable::transient(format!(
+                "git history: missing local object for {commit}:./{rel}"
+            )));
         }
     }
     Ok(None)
@@ -3278,6 +3310,69 @@ mod finding_tests {
         std::fs::write(dir.join("a.rs"), text).unwrap();
         git(dir, &["add", "a.rs"]);
         git(dir, &["commit", "-m", message]);
+    }
+
+    fn partial_clone(base: &Path, filter: &str) -> (PathBuf, String) {
+        let source = base.join("source");
+        git(base, &["init", "source"]);
+        git(&source, &["config", "uploadpack.allowFilter", "true"]);
+        commit(&source, V1, "first");
+        let url = format!("file://{}", source.display());
+        git(base, &["clone", filter, "--no-checkout", &url, "partial"]);
+        (base.join("partial"), url)
+    }
+
+    #[test]
+    fn missing_tree_fails_history_and_state_without_fetching() {
+        let base = temp_dir();
+        let (partial, _) = partial_clone(&base, "--filter=tree:0");
+        assert!(history(&partial, "a.rs").is_err());
+        assert!(crate::git_state(&partial).is_err());
+        assert!(!crate::checkout::Jailed::root(&partial)
+            .unwrap()
+            .git(&["cat-file", "-e", "HEAD^{tree}"])
+            .unwrap()
+            .status
+            .success());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn reviewed_version_never_fetches_a_missing_blob() {
+        let base = temp_dir();
+        let (partial, url) = partial_clone(&base, "--filter=blob:none");
+        let missing = || {
+            // Also block transports for Git before 2.45, which ignores GIT_NO_LAZY_FETCH.
+            !std::process::Command::new("git")
+                .current_dir(&partial)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "none")
+                .args(["cat-file", "-e", "HEAD:a.rs"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(missing(), "the fixture must omit the blob");
+        let hash = annotate::content_hash(V1.as_bytes());
+        let result = recover_version(&partial, "a.rs", &hash);
+        assert!(missing(), "the read fetched the blob: {result:?}");
+        let err = result.unwrap_err();
+        assert!(!err.lasting && err.reason.contains("missing"), "{err:?}");
+
+        git(&base, &["clone", &url, "full"]);
+        let full = base.join("full");
+        let (text, commit) = recover_version(&full, "a.rs", &hash).unwrap().unwrap();
+        assert_eq!(text, V1);
+        assert_eq!(commit, history(&full, "a.rs").unwrap().trim());
+        git(&full, &["rm", "a.rs"]);
+        git(&full, &["commit", "-m", "delete"]);
+        assert!(
+            recover_version(&full, "a.rs", &annotate::content_hash(b"absent"))
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Every prompt the fake model was asked, with its system prompt.
