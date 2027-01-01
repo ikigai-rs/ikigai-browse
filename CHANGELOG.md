@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The opt-in `gix-spike` test now measures cached and recomputed kernel reads and checks which readers run again when packed refs or worktree HEADs change. Browse behavior is unchanged (ledger #4259).
+- Added an opt-in `gix-spike` status parity test comparing complete porcelain records for renames, submodules, sparse checkouts, ignored files, and a browse root below the worktree (ledger #4262). Default behavior is unchanged.
 
 ## 0.25.2
 

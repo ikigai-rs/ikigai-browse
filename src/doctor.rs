@@ -8,7 +8,7 @@
 //! or a judgment could have been minted against a `.git` path, with the file's
 //! own text quoted in it (`oa:exact`, a model's prose). 0.18.2 refuses the path
 //! at every door, so those records now show as orphaned, but their stored text
-//! is still readable through the store. [`git_dir_records`](crate::doctor::git_dir_records) lists them so a
+//! is still readable through the store. [`git_dir_records`] lists them so a
 //! person can decide whether to remove them; it removes nothing.
 //!
 //! ### The shapes it looks for, read from this crate's writers
