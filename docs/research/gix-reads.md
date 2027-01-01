@@ -1,8 +1,10 @@
 # Reading git in-process through gitoxide: a measured spike
 
-Ledger #2496. The measurement example and the kernel test (ledger #4259) use the opt-in
-`gix-spike` feature, which CI exercises. No library code calls `gix`. Browse endpoints still
-read git through the hardened CLI in `src/checkout.rs`.
+Ledger #2496. Status: research note. The measurement example and the kernel test (ledger #4259)
+use the opt-in `gix-spike` feature, which CI exercises. Default behavior is unchanged: every browse
+endpoint still reads git through the hardened CLI in `src/checkout.rs`. Since ledger #4263 the
+library has one function that opens a repository through `gix`, behind the opt-in `gix-reads`
+feature, and no endpoint calls it yet (see "Opening a repository for a browse root" at the end).
 
 ## Question
 
@@ -220,7 +222,8 @@ on read performance.
    spawns, consider `core.fsmonitor=false` (and similar) in the protected command-scope config
    next to `safe.bareRepository`. Mirror whatever is decided in ikigai-repo's copy of the
    hardening.
-6. **Confine gix's repository reads like the jail confines names.** Specify how a gix-backed
+6. **Done since this spike ran:** ledger #4263, "Opening a repository for a browse root" below.
+   The original proposal follows. **Confine gix's repository reads like the jail confines names.** Specify how a gix-backed
    endpoint opens its repository: discovery bounds, the ceiling directories, refusing a tracked
    bare repository, and environment overrides. That way it is no weaker than `harden_git`.
 7. **Count git spawns per request in ikigai-repo and other history readers.** Repeat this note's
@@ -245,3 +248,67 @@ gix's tree/index and index/worktree changes; it is not a production implementati
 
 These fixtures are a gate for a future status implementation, not proof of parity for
 all Git configurations, conflicts, pathspecs, or file types. No default code path changes.
+
+## Opening a repository for a browse root (ledger #4263)
+
+Follow-up 6 above. `Jailed::with_gix_repository` in `src/checkout/gix_repo.rs`, behind the opt-in
+**`gix-reads`** feature (off by default, so a default build adds no crate), is the one function
+in the crate that opens a repository in-process. The reads that replace a spawn (ledgers #4260
+and #4261) open repositories only through it. The test `only_this_module_opens_a_repository`
+fails if another source file calls `gix::open`, `gix::discover`, `gix::init`,
+`ThreadSafeRepository`, `open_opts` or `upwards_opts`, or reaches another repository through the
+one it is lent (`.submodules(`, `.worktrees(`, `main_repo(`, `into_repo`). `gix-spike` stays for
+the example and the older tests.
+
+It never returns a `gix::Repository`. It takes a closure: it opens the repository, runs the
+caller's reads on it, then checks again that the root's names still lead to the directories the
+jail opened, and returns the closure's answer only if they do. Every other rule below is checked
+when the repository is opened, so a caller opens once for each request.
+
+The rule behind every row: the gix path is no weaker than the CLI path's hardening
+(`harden_git`: `REPOSITORY_ENV` and `TOKEN_ENV` removed; `safe.bareRepository=explicit`,
+`core.fsmonitor=false` and `core.hooksPath=/dev/null` in the command scope; the working
+directory pinned by `fchdir` to the jailed handle). Where gitoxide cannot do what the CLI does,
+or where following the repository would read outside it, the repository is **refused** rather
+than read. A refusal is `Error::Endpoint` naming the rule. Only a directory in no repository is
+`Error::NotFound`; a permission error or another failure while looking is `Error::Endpoint` with
+its cause, as `path_error` keeps it for the jail. Each test is in `src/checkout/gix_repo.rs`
+(`checkout::gix_repo::tests`) and runs under `cargo test --features gix-reads`. CI runs them on
+Linux and macOS through its existing `gix-spike` job: `gix-spike` turns `gix-reads` on.
+
+| # | Rule | CLI path today | gix path | Test |
+|---|---|---|---|---|
+| 1 | Discovery bounds and ceiling | git starts in the jailed directory (`fchdir` on the pinned handle) and walks up to `/`, not across a filesystem unless `GIT_DISCOVERY_ACROSS_FILESYSTEM` is inherited, stopping at an inherited `GIT_CEILING_DIRECTORIES`. It stops at the first `.git` that is not a directory (an invalid gitfile, or one naming a missing folder) with an error | Starts at the jailed directory and walks up, never across a filesystem, with no ceiling: a root below its work tree's top is supported, as on the CLI path. gix takes a path, not a handle, so the jailed names must still lead to the directories the jail opened (device and inode of the root and of the directory), checked before discovery, after opening and after the caller's reads; a swap is refused. A `.git` that is not a directory in any folder from the root up to, not including, the work tree found refuses the repository | `discovery_starts_at_the_root_and_walks_up_like_the_cli`, `replacing_the_root_does_not_redirect_the_repository`, `swapping_the_root_during_the_reads_is_an_error` (mirror `git_runs_in_the_jailed_root`, `replacing_root_does_not_redirect_reads_lists_or_git`); `discovery_stops_where_git_stops`; `a_failure_while_looking_is_not_absence`. The filesystem boundary is not tested: a test cannot mount a filesystem |
+| 2 | Refuse a discovered bare repository | `safe.bareRepository=explicit`: git refuses a bare repository it discovers, whether tracked files spell one or the root is one. A linked worktree of a bare repository is served | Discovery that finds a bare repository (`Path::Repository`) is refused. So is a repository whose configuration makes it bare (`core.bare=true`) or moves its work tree (`core.worktree` with `core.bare=false`): what is opened must be the work tree, git directory and common directory that were judged. `core.worktree` without `core.bare` is ignored, not refused, and the folder found is used. A linked worktree of a bare repository (`git clone --bare` then `git worktree add`, or the layout with a `.bare` folder) is served: only the bare refusal is skipped for it, and its work tree is still checked | `a_bare_repository_is_refused_as_the_cli_refuses_it` (mirrors `an_embedded_bare_repository_in_a_root_runs_none_of_its_config`), `configuration_may_not_make_it_bare_or_move_its_work_tree`, `a_linked_worktree_of_a_bare_repository_is_served`, `the_opened_repository_is_the_judged_one` |
+| 3 | Ignore inherited `GIT_*` overrides | Removes `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE` and the GitHub tokens; appends to an inherited `GIT_CONFIG_COUNT` | Reads no `GIT_*` variable at all: discovery through `upwards_opts` (never the `_with_environment_overrides` entry points or `apply_environment`), and gitoxide's environment permissions deny everything but `HOME` and `XDG_CONFIG_HOME` (to find the user's configuration, as git does). Inherited `GIT_CONFIG_*`, `GIT_CONFIG_GLOBAL`, `GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM` and `GIT_NO_REPLACE_OBJECTS` are ignored too | `the_inherited_git_environment_is_ignored`, in a child process so the variables reach no other test (mirrors `tests/host_env.rs`); the root is two levels below the inherited ceiling |
+| 4 | `safe.directory` and ownership | git refuses a repository owned by another user ("dubious ownership") unless a protected `safe.directory` (system, global or command scope) names it | `bail_if_untrusted(true)`: refused unless gitoxide judges it fully trusted, which for another user's repository means a `safe.directory` in the system or global configuration names it. An empty `safe.directory` resets the list on both paths | `foreign_ownership_is_refused_unless_safe_directory_names_it`: each half runs in a child with a scratch `HOME` whose `.gitconfig` sets `directory = *` and then resets the list with an empty `directory =`, so the machine's own configuration decides nothing. Both paths refuse; with `*` alone both read; once the list names the repository after the reset, both read. A test cannot make a file another user's without root, so ownership is simulated on both paths: git's own `GIT_TEST_ASSUME_DIFFERENT_OWNER` for the CLI, and for gitoxide a test-only trust seam that replaces only the ownership probe |
+| 5 | No program from the repository's configuration on object and ref reads | `core.fsmonitor=false`, `core.hooksPath=/dev/null` | The same three command-scope values are passed as API overrides. gitoxide starts no fsmonitor, hook or other program on object and ref reads in any case, so the test passes with or without them. `status` can run a filter program that the repository's configuration names (`filter.<driver>.clean` or `.process`), on both paths; nothing here reads `status` | `repository_configured_programs_do_not_run_on_gix_reads` (mirrors `repository_configured_programs_do_not_run_on_reads`, same fixture). It does not fail when the overrides are removed, since gitoxide starts no program there |
+| 6 | Alternates, the object directory and repository files outside the repository | git follows `objects/info/alternates` anywhere, and an `objects` directory, folder or file that is a link to anywhere | Every alternate (resolved recursively) must resolve inside the repository's common directory, and a missing one is refused. A symbolic link at `objects`, its two-character folders, `objects/pack` or `objects/info`, in the repository and in each alternate inside it, refuses the repository, and so does one at `index`, `config`, `config.worktree` or `shallow`, in the common directory and in a linked worktree's private one. Loose objects themselves are not checked | `object_directories_outside_the_repository_are_refused` (the CLI reads the outside objects in the same fixture), `symbolic_links_among_the_repository_folders_are_refused`, `symbolic_links_among_the_refs_are_refused` (a linked worktree's private `index`) |
+| 7 | A `.git` file that points elsewhere | git follows a `gitdir:` file, or a `.git` link, to any git directory | Followed only to a linked worktree: `.git` is a regular file, the target is `<common>/worktrees/<name>`, its `commondir` names `<common>` and its `gitdir` names this `.git` file back. A `.git` link, a `gitdir:` to another repository, and a submodule checkout's `.git` file are refused. A `.git` directory that has a `commondir` of its own is refused | `a_git_file_is_followed_only_to_a_linked_worktree` (a linked worktree reads as the CLI reads it; the CLI follows the others), `each_linked_worktree_link_is_checked` (each of the four links broken alone) |
+| 8 | `include.path` and `includeIf` | git reads every file a configuration includes | No include is followed from any configuration file, and a repository whose own configuration (`config`, `config.worktree`) has an `include` or `includeIf` section is refused, since the CLI would read it | `includes_in_the_repository_configuration_are_refused` (the CLI reads the included value), `includes_are_not_followed` (the user's `.gitconfig` includes a file; the CLI reads its value, gitoxide does not) |
+| 9 | Symbolic links among the refs | git follows a loose ref that is a link, and a linked `HEAD`, `packed-refs` or refs directory | A symbolic link at `HEAD`, `packed-refs` or anywhere under `refs/`, in the common directory or a linked worktree's private one, refuses the repository | `symbolic_links_among_the_refs_are_refused` (the CLI resolves the linked loose ref; a linked worktree's private `HEAD`) |
+| 10 | Replace refs and grafts | git honors `refs/replace/` and `info/grafts` | Replace refs read as the CLI reads them (a replaced object reads as its replacement). gitoxide does not read grafts, so a repository with `info/grafts` is refused | `replace_refs_read_as_the_cli_and_grafts_are_refused`; `the_inherited_git_environment_is_ignored` also shows `GIT_NO_REPLACE_OBJECTS` is not read |
+| 11 | `gitoxide` settings in the repository | git has no `gitoxide` settings and reads none | A repository whose own configuration (`config` or `config.worktree`) has any `gitoxide` section is refused, with its own message | `gitoxide_sections_in_the_repository_configuration_are_refused`: index file, shallow file, refs namespace and replace-ref base, and one in `config.worktree` |
+| 12 | A format gitoxide cannot read as git does | git reads the formats it knows and refuses the others | An `extensions.*` key outside `objectFormat`, `worktreeConfig`, `relativeWorktrees`, `preciousObjects` and `refStorage` is refused, and so is a `refStorage` other than `files` | `formats_gitoxide_cannot_read_as_git_does_are_refused` (`partialClone`, an unknown key and `reftable` refused; `refStorage=files` and `worktreeConfig` read) |
+
+Each check above was removed alone, and a test then failed (the pull request for ledger #4263
+lists the runs), except these: the filesystem boundary (rule 1) and the program rule (rule 5),
+which stay untested, and the refusals no fixture reaches (a repository with no work tree, a work
+tree that does not enclose the root, an object or refs folder that cannot be read).
+
+Some ordinary repositories are refused by this path though the CLI reads them: a work tree made
+with `git init --separate-git-dir` (its `.git` file names a git directory that is no linked
+worktree), a worktree moved by hand without `git worktree repair` (its `gitdir` no longer names
+its `.git` file back), and a repository with a missing alternate.
+
+Opening checks the refs folder for symbolic links, so its cost grows with the number of loose
+refs. With 10,000 loose refs, opening and reading `HEAD` took 22 ms in a debug build, against 6 ms
+for one `git` process (the review's measurement). The ignored test
+`opening_cost_with_many_loose_refs` repeats it (`cargo test --features gix-reads --lib --
+--ignored opening_cost --nocapture`): on the Linux machine that wrote this section, in a debug
+build, 19 ms in-process against 37 ms for one `git rev-parse HEAD` through the CLI path, where a
+`git` process in a repository with no extra refs also takes about 36 ms.
+
+A repository's own `.git` is not tracked content: whoever can write it is on the host, as for the
+CLI path's hooks (ledger #3988). The tree and file pages still read the work tree through the
+jail, not through this function.
